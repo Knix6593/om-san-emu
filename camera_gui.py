@@ -835,16 +835,31 @@ def ask_firmware(tk):
 
 
 def test_child(pipe):
-    """Two ARM instructions, to see that the CPU emulator is there and works."""
-    u = x.Uc(x.UC_ARCH_ARM, x.UC_MODE_ARM)
-    u.mem_map(0, 0x1000)
-    u.mem_write(0, bytes.fromhex("2a00a0e3" "010080e2"))   # mov r0, #42; add r0, r0, #1
-    u.emu_start(0, 8)
-    pipe.send(u.reg_read(x.A.UC_ARM_REG_R0))
+    """The real emulator with a tiny program in place of the firmware: count, and read a hardware register each time."""
+    try:
+        pipe.send("the second process started")
+        u = x.Uc(x.UC_ARCH_ARM, x.UC_MODE_ARM)
+        pipe.send("CPU emulator created")
+        u.mem_map(0, 0x1000)
+        u.mem_write(0, bytes.fromhex("2a00a0e3" "010080e2"))                    # mov r0, #42; add r0, r0, #1
+        u.emu_start(0, 8)
+        pipe.send(f"first instructions done, 43 expected: {u.reg_read(x.A.UC_ARM_REG_R0)}")
+        # mov r1, #0xF0000000; loop: ldr r2, [r1]; add r0, r0, #1; b loop
+        m = x.LabCamera(bytes.fromhex("0f12a0e3" "002091e5" "010080e2" "fcffffea").ljust(0x10000, b"\0"), b"", b"",
+                        card=x.blank_card(), live=True)
+        pipe.send("camera memory and hardware set up")
+        m.run(20, until_ms=200)
+        m.uc.going = False
+        pipe.send(f"ran {m.ms} ms, {m.r(0)} rounds, {m.stop_reason}")
+        pipe.send(m.ms >= 200 and m.r(0) > 1000)
+    except Exception:
+        pipe.send(traceback.format_exc())
+        pipe.send(False)
 
 
 def self_test(tk):
-    """For checking a build without firmware: window, pictures, second process and CPU emulator. Exit code 0 = good."""
+    """For checking a build without firmware: window, pictures, second process and CPU emulator. Exit code 0 = good.
+    What went on is added to errors.txt if it is not good."""
     from PIL import Image
     Window.start = lambda self: (setattr(self, "pipe", mp.Pipe()[0]), setattr(self, "process", mp.current_process()))
     w = Window(tk, "")
@@ -855,12 +870,16 @@ def self_test(tk):
     child = mp.Process(target=test_child, args=(theirs,))
     child.start()
     theirs.close()
+    said = ["self-test: the window works"]
     try:
-        good = mine.poll(60) and mine.recv() == 43
-    except EOFError:
-        good = False
+        while not isinstance(said[-1], bool):
+            said.append(mine.recv() if mine.poll(60) else False)
+    except (EOFError, OSError) as e:
+        said += [repr(e), False]
     child.join(10)
-    sys.exit(0 if good else 1)
+    if not said[-1]:
+        note_error("\n".join(map(str, said)) + f"\nexit code of the second process: {child.exitcode}")
+    sys.exit(0 if said[-1] else 1)
 
 
 def main():
