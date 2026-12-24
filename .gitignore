@@ -1,0 +1,25 @@
+# Camera firmware and anything extracted from it: never commit
+*.bin
+*.BIN
+*.wav
+*.WAV
+*.bmp
+split/
+
+# Emulator output
+out/
+shot/
+boot_out/
+report.json
+mmio.csv
+coverage.txt
+
+# Ghidra
+*.gpr
+*.rep/
+*.lock
+
+# Python
+__pycache__/
+*.pyc
+.venv/
