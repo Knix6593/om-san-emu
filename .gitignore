@@ -23,3 +23,7 @@ coverage.txt
 __pycache__/
 *.pyc
 .venv/
+
+# Packaging
+build/
+dist/

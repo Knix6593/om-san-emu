@@ -1,0 +1,905 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""camera_gui.py - the emulated XZ-2 as a window with working controls. Also what om-san-emu.exe runs.
+
+    py -m pip install -r requirements.txt
+    py camera_gui.py [SAN_E_531_1300_0000_0000.bin | 00_MAIN_00000000.bin]
+
+Without a file name it asks for one: either the original update file, or 00_MAIN from "san_probe.py --split" with
+01_ND1 and 02_ND2 beside it. Settings, internal memory and card are kept in the .om-san-emu folder in your home
+folder. Nothing is written to the firmware files or to any device.
+"""
+import calendar
+import hashlib
+import itertools
+import json
+import multiprocessing as mp
+import os
+import queue
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import traceback
+import wave
+import zipfile
+
+import xz2_boot as x
+
+VERSION = "0.2"
+SOURCE = "https://github.com/Knix6593/om-san-emu"
+HERE = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))        # inside the .exe, or this folder
+HOME = os.path.join(os.path.expanduser("~"), ".om-san-emu")
+CONFIG, STATE, ERRORS = (os.path.join(HOME, n) for n in ("config.json", "xz2.zip", "errors.txt"))
+MODES = ("-", "iAUTO", "P", "A", "S", "M", "C1", "C2", "SCN", "ART")
+
+
+# ---- firmware and saved state -----------------------------------------------------------------------------------
+
+def load_firmware(path):
+    """(main, nd1, nd2) from the update file, or from split records."""
+    with open(path, "rb") as f:
+        data = f.read()
+    if hashlib.sha256(data).hexdigest() == x.SHA256:
+        out, folder = [data], os.path.dirname(os.path.abspath(path))
+        for start, magic in (("01_ND1", b"321E"), ("02_ND2", b"021E")):
+            names = [n for n in os.listdir(folder) if start in n and n.lower().endswith(".bin")]
+            if not names:
+                raise ValueError(f"The {start} file must be in the same folder as the main program.")
+            with open(os.path.join(folder, names[0]), "rb") as f:
+                out.append(f.read())
+            if out[-1][:4] != magic:
+                raise ValueError(f"{names[0]} is not the record it is named after.")
+        return out
+    import san_probe
+    found = {}
+    if len(data) > 1 << 20:
+        image = san_probe.unscramble(data, san_probe.SAN, True)
+        for _, kind, _, _, at, n in san_probe.records(image):
+            found[kind] = image[at:at + n]
+    if "MAIN" not in found:
+        raise ValueError("This is neither an Olympus SAN_E update file nor the XZ-2 main program.")
+    if hashlib.sha256(found["MAIN"]).hexdigest() != x.SHA256 or not {"ND1", "ND2"} <= set(found):
+        raise ValueError("This update is not for the XZ-2, version 1.3. Only that version is supported.")
+    return [found["MAIN"], found["ND1"], found["ND2"]]
+
+
+def fresh_parts(nd1, nd2):
+    parts = {p: bytearray(b"\xff") * (n * 512) for p, n in x.Camera.SECTORS.items()}
+    for at, data in ((x.Camera.ND1_AT, nd1), (x.Camera.ND2_AT, nd2)):
+        parts[0x69][at * 512:at * 512 + len(data)] = data
+    parts[0x68][0x1F800:0x1F808] = b"NAND\1\0\0\0"
+    return parts
+
+
+def own_data(parts):
+    """(name, bytes-like part of flash) for everything but the firmware's own ND1 and ND2 records."""
+    after = (x.Camera.ND2_AT + 0x4300) * 512                # ND2 ends below this; the user settings are at sector 0x22E00
+    for p, data in parts.items():
+        spans = ((0, x.INTERNAL * 512), (after, len(data))) if p == 0x69 else ((0, len(data)),)
+        for a, b in spans:
+            yield f"flash_{p:02X}_{a:X}", data, a, b
+
+
+def save_state(parts, card, backup):
+    """Settings, internal memory, card, and the chip that a backup battery keeps alive."""
+    os.makedirs(HOME, exist_ok=True)
+    with zipfile.ZipFile(STATE + ".new", "w", zipfile.ZIP_DEFLATED, compresslevel=1) as z:
+        for name, data, a, b in own_data(parts):
+            z.writestr(name, bytes(data[a:b]))
+        z.writestr("card", bytes(card))
+        z.writestr("backup", bytes(backup))
+    os.replace(STATE + ".new", STATE)
+
+
+def load_state(nd1, nd2):
+    """(parts, card, backup), or None if there is nothing usable yet."""
+    try:
+        with zipfile.ZipFile(STATE) as z:
+            parts, card, backup = fresh_parts(nd1, nd2), bytearray(z.read("card")), bytearray(z.read("backup"))
+            for name, data, a, b in own_data(parts):
+                data[a:b] = z.read(name)
+        return parts, card, backup
+    except (OSError, KeyError, zipfile.BadZipFile):
+        return None
+
+
+def note_error(text):
+    """A program without a console has nowhere else to say it."""
+    try:
+        os.makedirs(HOME, exist_ok=True)
+        with open(ERRORS, "a", encoding="utf-8") as f:
+            f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')}  version {VERSION}, {sys.platform}\n{text.strip()}\n\n")
+    except OSError:
+        pass
+
+
+# ---- the camera, in a process of its own ------------------------------------------------------------------------
+
+class Runner:
+    """Runs the emulator, takes commands from the window, and sends it pictures, sounds and messages."""
+    FRAME = 0.08                                            # seconds between pictures, at least
+
+    def __init__(self, pipe, path):
+        self.pipe, self.m, self.plugged, self.has_card, self.mode = pipe, None, {}, True, 2
+        self.light, self.focus, self.down, self.quit = 1500.0, 1050, {}, False
+        self.heard, self.last, self.sent, self.usb_said, self.speed = 0, None, 0.0, 0, (time.perf_counter(), 0)
+        self.tell("state", "loading")
+        self.image, *self.nd = load_firmware(path)
+        self.parts, self.card, self.backup = load_state(*self.nd) or (None, x.blank_card(), bytearray(256))
+        if self.parts is None:
+            self.tell("state", "first")
+            self.first_start()
+        self.power_on()
+
+    def camera(self):
+        m = self.m = x.LabCamera(self.image, *self.nd, parts=self.parts, card=self.card, live=True)
+        self.parts = m.parts
+        m.set_date(calendar.timegm(time.localtime()), self.backup)
+        self.last, self.usb_said, self.start, self.speed = None, 0, time.perf_counter(), (time.perf_counter(), 0)
+        return m
+
+    def first_start(self):
+        """What a new owner does: switch on, off, and on again, choose English, and set the date and home city."""
+        def run(ms):
+            end = m.ms + ms
+            while m.ms < end:
+                m.run(5, until_ms=min(end, m.ms + 40))
+                self.show()
+
+        def off():
+            m.press("power", m.ms + 1, 150)
+            while not m.off and m.ms < 30000:
+                run(100)
+            run(2500)
+            m.uc.going = False
+
+        m = self.camera()
+        run(8000)                                           # the camera writes its factory settings
+        off()
+        m = self.camera()
+        run(2600)
+        for key in ("ok", *("up", "right") * 4, "up", "ok", "ok"):
+            m.press(key, m.ms + 10)
+            run(550)
+        run(1500)
+        off()
+        self.backup[0xA] |= 1                               # assumed to be the chip's "power was never lost" bit
+
+    def tell(self, *what):
+        self.pipe.send(what)
+
+    def power_on(self):
+        self.tell("state", "on")
+        m = self.camera()
+        if not self.has_card:
+            m.card = None
+        m.mode(self.mode)
+        for name, on in self.plugged.items():
+            if on and name in ("flash-up", "lever"):
+                m.hold(name)
+            elif on:
+                m.at(2500, m.hold, name, True)              # cables: once the camera has started
+        self.scene()
+
+    def power_off(self):
+        self.m.uc.going = False
+        self.m = None
+        self.tell("state", "saving")
+        save_state(self.parts, self.card, self.backup)
+        self.tell("state", "off")
+
+    def scene(self):
+        self.m.SCENE, self.m.FOCUS_AT = self.light, self.focus
+
+    def command(self, what, *a):
+        m = self.m
+        if what == "quit":
+            self.quit = True
+            if m and not m.off:
+                m.press("power", m.ms + 1, 150)
+        elif what == "button":
+            name, on = a
+            if m is None:
+                if name == "power" and on:
+                    self.power_on()
+            elif on:
+                self.down[name] = m.ms
+                m.hold(name)
+            else:                                           # quick clicks must still be long enough to be noticed
+                m.at(max(m.ms, self.down.get(name, 0) + 130), m.hold, name, False)
+        elif what == "shutter":                             # one press: focus first, then all the way down
+            if m and a[0]:
+                self.down["shutter"] = m.ms
+                m.hold("half")
+                m.at(m.ms + 700, m.hold, "shutter", True)
+            elif m:
+                end = max(m.ms, self.down.get("shutter", 0) + 1000)
+                m.at(end, m.hold, "shutter", False)
+                m.at(end + 50, m.hold, "half", False)
+        elif what == "plug":
+            name, on = a
+            self.plugged[name] = on
+            if m:
+                m.hold(name, on)
+        elif what == "card":
+            self.has_card = a[0]
+            if m:
+                m.card = self.card if a[0] else None
+        elif what == "mode":
+            self.mode = a[0]
+            if m:
+                m.mode(a[0])
+        elif what in ("turn", "ring"):
+            if m:
+                getattr(m, what)(a[0])
+        elif what == "light":
+            self.light = a[0]
+            if m:
+                self.scene()
+        elif what == "distance":
+            self.focus = a[0]
+            if m:
+                self.scene()
+        elif what == "export":
+            files = {f"card/{k}": v for k, v in x.card_files(self.card).items()}
+            files.update({f"internal/{k}": v for k, v in x.card_files(self.parts[0x69]).items()})
+            for name, data in files.items():
+                to = os.path.join(a[0], *name.split("/"))
+                os.makedirs(os.path.dirname(to), exist_ok=True)
+                with open(to, "wb") as f:
+                    f.write(data)
+            self.tell("exported", a[0], len(files))
+        elif what == "battery":
+            if m:
+                self.power_off()
+        elif what == "reset":
+            self.quit = "reset"
+
+    def show(self):
+        if time.perf_counter() - self.sent > self.FRAME:
+            self.sent, shot = time.perf_counter(), x.snapshot(self.m)
+            if shot != self.last:
+                self.last = shot
+                self.tell("frame", shot)
+
+    def news(self):
+        """Whatever the window should hear about."""
+        m, now = self.m, time.perf_counter()
+        while m.sounds:                                     # a sound goes out when it is complete
+            size = len(m.sounds[0][3])
+            if len(m.sounds) == 1 and m.playing and (size != self.heard or not size):
+                self.heard = size                           # still growing
+                break
+            _, rate, channels, data = m.sounds.pop(0)
+            self.heard = 0
+            if data:
+                self.tell("sound", rate, channels, bytes(data))
+        for ms, text in m.usb.log[self.usb_said:]:
+            self.tell("log", f"USB: {text}")
+        self.usb_said = len(m.usb.log)
+        self.show()
+        if now - self.speed[0] > 1:
+            self.tell("speed", (m.ms - self.speed[1]) / 1000 / (now - self.speed[0]))
+            self.speed = (now, m.ms)
+            m.photos.clear()
+            for log in (m.scaled, m.jpegs, m.encoded, m.fills, m.flash_log, m.internal.log, m.finder.log, m.started):
+                del log[:-50]
+
+    def loop(self):
+        while True:
+            while self.pipe.poll(0 if self.m else 0.2):
+                self.command(*self.pipe.recv())
+            m = self.m
+            if m is None:
+                if self.quit:
+                    return
+                continue
+            m.run(2, until_ms=m.ms + 10)
+            if m.stop_reason != "time limit":
+                note_error(f"emulation stopped at {m.ms} ms: {m.stop_reason}")
+                self.tell("state", "crashed", m.stop_reason)
+                m.uc.going, self.m = False, None
+                continue
+            self.news()
+            if m.off and m.ms > m.off + 2500:               # lens parked, everything written
+                self.power_off()
+            elif self.quit == "reset":
+                m.uc.going = False
+                return
+            ahead = m.ms / 1000 - (time.perf_counter() - self.start)
+            if ahead > 0.02:
+                time.sleep(ahead - 0.01)
+            elif ahead < -0.5:
+                self.start = time.perf_counter() - m.ms / 1000              # too slow to keep up: do not rush later
+
+
+def camera_process(pipe, path):
+    try:
+        Runner(pipe, path).loop()
+        pipe.send(("state", "gone"))
+    except (EOFError, BrokenPipeError, KeyboardInterrupt):
+        pass
+    except ValueError as e:
+        pipe.send(("state", "refused", str(e)))
+    except Exception:
+        note_error(traceback.format_exc())
+        pipe.send(("state", "crashed", traceback.format_exc()))
+
+
+# ---- sound ------------------------------------------------------------------------------------------------------
+
+def play(rate, channels, data, folder, count=itertools.count()):
+    path = os.path.join(folder, f"sound{next(count) % 16}.wav")             # one that is still playing cannot be rewritten
+    try:
+        with wave.open(path, "wb") as f:
+            f.setnchannels(channels)
+            f.setsampwidth(2)
+            f.setframerate(rate)
+            f.writeframes(data)
+        if sys.platform == "win32":
+            import winsound
+            winsound.PlaySound(path, winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT)
+        else:
+            subprocess.Popen(["afplay" if sys.platform == "darwin" else "aplay", path],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, RuntimeError):
+        pass                                                # no sound output: carry on silently
+
+
+# ---- the window -------------------------------------------------------------------------------------------------
+
+BODY, DECK, EDGE, KEY, KEY_ON, INK, DIM, BLUE, BACK = \
+    "#26272a", "#303136", "#17181a", "#35363b", "#5b8dd6", "#e8e8ea", "#9a9ba1", "#7fb0f0", "#1b1c1f"
+KEYS = {"Up": "up", "Down": "down", "Left": "left", "Right": "right", "Return": "ok", "Escape": "menu", "p": "play",
+        "i": "info", "1": "fn1", "2": "fn2", "r": "movie", "plus": "tele", "equal": "tele", "minus": "wide",
+        "f": "half", "space": "shutter"}
+HINTS = {"up": "Up: exposure compensation  [arrow keys]", "down": "Down: drive mode and self-timer  [arrow keys]",
+         "left": "Left: focus area  [arrow keys]", "right": "Right: flash  [arrow keys]", "ok": "OK  [Enter]",
+         "menu": "MENU  [Esc]", "info": "INFO  [I]", "play": "Playback  [P]", "fn1": "Fn1  [1]",
+         "movie": "Movie: not working yet. The camera gets stuck in REC; take out the battery to get out  [R]", "power": "Power: click to switch on or off",
+         "shutter": "Shutter: click to focus and shoot  [Space]; right-click and hold to focus only  [F]",
+         "tele": "Zoom in: hold  [+]", "wide": "Zoom out: hold  [-]",
+         "dial": "Rear dial: turn it with the mouse wheel, or click its left or right edge  [ and ]",
+         "mode": "Mode dial: mouse wheel, or click a mode", "flash-up": "Flash switch: click to raise or lower the flash"}
+
+
+class Window:
+    def __init__(self, tk, path):
+        import tkinter as T
+        from tkinter import ttk
+        self.T, self.ttk, self.tk, self.path = T, ttk, tk, path
+        self.k = k = max(0.55, min(1.0, (tk.winfo_screenheight() - 150) / 730, (tk.winfo_screenwidth() - 290) / 1090))
+        self.folder, self.shots, self.pressed = tempfile.TemporaryDirectory(ignore_cleanup_errors=True), queue.Queue(1), {}
+        self.mode, self.toggles, self.state, self.photo = 2, {}, "loading", None
+        self.releases, self.closing, self.muted = {}, False, T.BooleanVar(value=False)
+        tk.title("om-san-emu: XZ-2")
+        tk.report_callback_exception = lambda *e: note_error("".join(traceback.format_exception(*e)))
+        try:
+            self.icon = T.PhotoImage(file=os.path.join(HERE, "packaging", "icon.png"))
+            tk.iconphoto(True, self.icon)
+        except T.TclError:
+            pass
+        self.menu()
+        from tkinter import font
+        for name in ("TkDefaultFont", "TkTextFont", "TkMenuFont"):
+            font.nametofont(name).configure(size=-max(9, round(13 * k)))
+        tk.configure(bg=BACK)
+        tk.resizable(False, False)
+        self.c = c = T.Canvas(tk, width=1090 * k, height=712 * k, bg=BACK, highlightthickness=0)
+        c.grid(row=0, column=0, padx=(8, 0), pady=(8, 0))
+        self.draw()
+        self.panel()
+        self.hint = T.Label(tk, anchor="w", bg=BACK, fg=DIM, font="TkDefaultFont", padx=12, pady=round(6 * k))
+        self.hint.grid(row=1, column=0, columnspan=2, sticky="ew")
+        for key, name in KEYS.items():
+            tk.bind(f"<KeyPress-{key}>", lambda e, n=name: self.key(n, True))
+            tk.bind(f"<KeyRelease-{key}>", lambda e, n=name: self.key(n, False))
+        tk.bind("<bracketleft>", lambda e: self.send("turn", -1))
+        tk.bind("<bracketright>", lambda e: self.send("turn", 1))
+        tk.protocol("WM_DELETE_WINDOW", self.close)
+        threading.Thread(target=self.render, daemon=True).start()
+        self.start()
+        self.poll()
+
+    def menu(self):
+        T, bar = self.T, self.T.Menu(self.tk)
+        for title, items in (
+                ("File", (("Open firmware...", self.other_firmware), ("Save photos to a folder...", self.export),
+                          ("Show settings folder", lambda: show_folder(HOME)), None, ("Exit", self.close))),
+                ("Camera", (("Power", lambda: (self.touch("power", True), self.tk.after(150, self.touch, "power", False))),
+                            ("Take out the battery", lambda: self.send("battery")), None,
+                            ("Factory reset and empty card...", self.reset))),
+                ("Help", (("Keyboard and mouse", self.help), ("About", self.about)))):
+            m = T.Menu(bar, tearoff=0)
+            for item in items:
+                m.add_command(label=item[0], command=item[1]) if item else m.add_separator()
+            bar.add_cascade(label=title, menu=m)
+        self.tk.config(menu=bar)
+
+    def help(self):
+        from tkinter import messagebox
+        messagebox.showinfo("Keyboard and mouse", "Arrow keys, Enter = OK, Esc = MENU\nP = playback, I = INFO, 1 = Fn1, 2 = Fn2\n"
+                            "Space = shutter, F = focus only\n+ and - = zoom, [ and ] = rear dial\n\n"
+                            "Shutter: click to focus and shoot, right-click and hold to focus only.\n"
+                            "Dials: turn them with the mouse wheel.\n\nIf the camera gets stuck, take out the battery.")
+
+    def about(self):
+        from tkinter import messagebox
+        messagebox.showinfo("About om-san-emu", f"om-san-emu {VERSION}\nEmulator for Sanyo-built Olympus cameras: XZ-2, firmware 1.3\n\n"
+                            "Unofficial; not connected with Olympus, OM Digital Solutions or Sanyo. It contains no camera firmware. "
+                            "A good run here does not make a firmware file safe to flash.\n\n"
+                            f"Free software under the GNU GPL, version 2, without any warranty. Source code and licence:\n{SOURCE}\n\n"
+                            "Uses the Unicorn CPU emulator (GPL-2.0), Python and Pillow.")
+
+    def other_firmware(self):
+        path = ask_firmware(self.tk)
+        if path:
+            self.path = os.path.abspath(path)
+            self.send("reset")                              # leaves without saving; a new one starts when it has gone
+            if not self.process.is_alive():
+                self.start()
+
+    # -- talking to the camera
+    def start(self):
+        self.pipe, child = mp.Pipe()
+        self.process = mp.Process(target=camera_process, args=(child, self.path), daemon=True)
+        self.process.start()
+        child.close()
+
+    def send(self, *what):
+        try:
+            self.pipe.send(what)
+        except (OSError, ValueError):
+            pass
+
+    def poll(self):
+        try:
+            while self.pipe.poll():
+                self.heard(*self.pipe.recv())
+        except (EOFError, OSError):
+            pass                                            # the camera's process has ended
+        if self.state == "gone" and self.closing:
+            return self.tk.destroy()
+        self.tk.after(20, self.poll)
+
+    def heard(self, what, *a):
+        if what == "frame":
+            self.say_on_screen("")
+            try:
+                self.shots.put_nowait(a[0])
+            except queue.Full:                              # drawing is behind: show the newer one
+                try:
+                    self.shots.get_nowait()
+                except queue.Empty:
+                    pass
+                self.shots.put(a[0])
+        elif what == "sound":
+            if not self.muted.get():
+                play(*a, self.folder.name)
+        elif what == "speed":
+            self.speed.config(text=f"Speed: {a[0]:.0%} of a real camera")
+        elif what == "log":
+            self.note(a[0])
+        elif what == "exported":
+            self.note(f"{a[1]} file{'s' * (a[1] != 1)} saved in {a[0]}")
+        elif what == "state":
+            self.changed(*a)
+
+    def changed(self, state, detail=""):
+        self.state = state
+        text = {"loading": "Reading the firmware...", "first": "First start: setting up the camera...",
+                "saving": "Saving...", "off": "Switched off\nClick the power button", "on": "Starting..."}.get(state)
+        if state in ("saving", "off"):
+            self.c.itemconfig(self.picture, image="")
+            self.photo = None
+            self.speed.config(text="")
+        if text:
+            self.say_on_screen(text)
+        if state == "first":
+            self.hint.config(text="First start: the camera sets itself up, switching off and on a few times. About 20 seconds.")
+        elif state == "on":
+            self.hint.config(text="Ready. Point at a control to see what it does.")
+        if state == "refused":
+            from tkinter import messagebox
+            messagebox.showerror("Cannot use this file", detail)
+            self.path = ask_firmware(self.tk)
+            if not self.path:
+                return self.tk.destroy()
+            self.start()
+        elif state == "crashed":
+            self.say_on_screen("The emulator stopped\nClick the power button to restart")
+            self.note(detail.strip().splitlines()[-1])
+        elif state == "gone":
+            if not self.closing:                            # after "factory reset"
+                self.start()
+
+    def note(self, text):
+        self.log.config(state="normal")
+        self.log.insert("end", text + "\n")
+        self.log.see("end")
+        self.log.config(state="disabled")
+
+    def close(self):
+        if self.closing or self.state != "on":
+            return self.tk.destroy()
+        self.closing = True
+        self.hint.config(text="Switching the camera off and saving...")
+        self.send("quit")
+        self.tk.after(15000, self.tk.destroy)
+
+    # -- the screen
+    def say_on_screen(self, text):
+        self.c.itemconfig(self.message, text=text)
+
+    def render(self):
+        """In a thread: turns screen contents into pictures of the right size."""
+        while True:
+            shot = self.shots.get()
+            view, (w, h) = x.render(shot), self.screen
+            if view.width * h != view.height * w:           # a television is wider than the camera's screen
+                from PIL import Image
+                fit = Image.new("RGB", (w, h))
+                part = view.resize((w, w * view.height // view.width))
+                fit.paste(part, (0, (h - part.height) // 2))
+                view = fit
+            elif view.size != (w, h):
+                view = view.resize((w, h))
+            self.tk.after(0, self.show, view)
+
+    def show(self, view):
+        from PIL import ImageTk
+        if self.state in ("on", "first"):
+            self.photo = ImageTk.PhotoImage(view)
+            self.c.itemconfig(self.picture, image=self.photo)
+
+    # -- drawing the camera
+    def box(self, x0, y0, x1, y1, r, **o):
+        k = self.k
+        p = [v * k for v in (x0 + r, y0, x1 - r, y0, x1, y0, x1, y0 + r, x1, y1 - r, x1, y1, x1 - r, y1, x0 + r, y1,
+                             x0, y1, x0, y1 - r, x0, y0 + r, x0, y0)]
+        return self.c.create_polygon(p, smooth=True, **o)
+
+    def disc(self, cx, cy, r, **o):
+        k = self.k
+        return self.c.create_oval((cx - r) * k, (cy - r) * k, (cx + r) * k, (cy + r) * k, **o)
+
+    def word(self, cx, cy, text, size=11, fill=INK, **o):
+        return self.c.create_text(cx * self.k, cy * self.k, text=text, fill=fill,
+                                  font=("TkDefaultFont", -max(8, round(size * 1.35 * self.k)), "bold"), **o)
+
+    def line(self, *p, **o):
+        return self.c.create_line([v * self.k for v in p], fill=o.pop("fill", INK), width=max(1, 2 * self.k), **o)
+
+    def control(self, name, shape, marks=(), wheel=None, press=None):
+        """Make a shape and its marks one control."""
+        tag = f"control-{name}"
+        for item in (shape, *marks):
+            self.c.addtag_withtag(tag, item)
+        self.pressed[name] = shape, self.c.itemcget(shape, "fill")
+        press = press or (lambda on, e: self.touch(name, on))
+        self.c.tag_bind(tag, "<ButtonPress-1>", lambda e: press(True, e))
+        self.c.tag_bind(tag, "<ButtonRelease-1>", lambda e: press(False, e))
+        self.c.tag_bind(tag, "<Enter>", lambda e: (self.c.config(cursor="hand2"), self.hint.config(text=HINTS.get(name, ""))))
+        self.c.tag_bind(tag, "<Leave>", lambda e: self.c.config(cursor=""))
+        if wheel:
+            self.wheels[tag] = wheel
+        return tag
+
+    def wheel(self, d):
+        for tag in self.c.gettags("current"):
+            if tag in self.wheels:
+                self.wheels[tag](d)
+
+    def draw(self):
+        c, k = self.c, self.k
+        self.wheels = {}
+        c.bind("<MouseWheel>", lambda e: self.wheel(-1 if e.delta < 0 else 1))      # Windows, macOS
+        c.bind("<Button-4>", lambda e: self.wheel(1))                               # Linux
+        c.bind("<Button-5>", lambda e: self.wheel(-1))
+        # top plate, seen from above
+        self.box(20, 14, 1070, 146, 26, fill=DECK, outline=EDGE, width=2)
+        self.word(545, 32, "TOP", 8, DIM)
+        self.flash = self.box(60, 62, 150, 98, 14, fill=KEY, outline=EDGE, width=2)
+        self.flash_knob = self.box(64, 66, 102, 94, 10, fill="#77787e", outline="")
+        self.control("flash-up", self.flash, (self.flash_knob, self.word(182, 80, "\u2191 UP", 11)), press=self.raise_flash)
+        self.box(330, 52, 560, 112, 10, fill=EDGE, outline="")
+        self.shoe = self.word(445, 82, "accessory port", 9, DIM)
+        power = self.disc(660, 82, 22, fill=KEY, outline=EDGE, width=2)
+        self.control("power", power, (c.create_arc(650 * k, 73 * k, 670 * k, 93 * k, start=125, extent=290, style="arc",
+                                                   outline=INK, width=max(1, 2 * k)), self.line(660, 69, 660, 82)))
+        self.disc(775, 82, 50, fill=EDGE, outline="")
+        o = dict(fill=KEY, outline=EDGE, width=2)
+        box = [v * k for v in (727, 34, 823, 130)]
+        self.control("wide", c.create_arc(box, start=95, extent=170, **o), (self.word(738, 82, "W", 12),))
+        self.control("tele", c.create_arc(box, start=-85, extent=170, **o), (self.word(812, 82, "T", 12),))
+        shutter = self.disc(775, 82, 27, fill="#b9bac0", outline=EDGE, width=2)
+        tag = self.control("shutter", shutter)
+        for event, on in (("<ButtonPress-3>", True), ("<ButtonRelease-3>", False)):
+            c.tag_bind(tag, event, lambda e, on=on: self.touch("half", on))
+        movie = self.disc(868, 82, 21, fill="#8e2a2a", outline=EDGE, width=2)
+        self.control("movie", movie, (self.disc(868, 82, 11, fill="#e05252", outline=""),))
+        dial = self.disc(985, 82, 58, fill=KEY, outline=EDGE, width=2)
+        self.mode_words = []
+        import math
+        for i, m in enumerate(MODES[1:], 1):
+            a = math.radians((i - 5) * 36 - 90)
+            self.mode_words.append(self.word(985 + 41 * math.cos(a), 82 + 41 * math.sin(a), m, 7.5, DIM))
+        self.mode_now = self.word(985, 82, "P", 15)
+        self.control("mode", dial, (*self.mode_words, self.mode_now), wheel=lambda d: self.turn_mode(self.mode + d),
+                     press=lambda on, e: None)
+        for i, w in enumerate(self.mode_words, 1):
+            c.tag_bind(w, "<ButtonPress-1>", lambda e, i=i: self.turn_mode(i))
+        self.turn_mode(2, quiet=True)
+        # back
+        self.box(20, 156, 1070, 706, 30, fill=BODY, outline=EDGE, width=2)
+        self.box(38, 176, 802, 700, 14, fill="#0c0c0e", outline="#3b3c41", width=2)
+        self.screen = round(720 * k), round(480 * k)
+        c.create_rectangle(60 * k, 196 * k, 780 * k, 676 * k, fill="black", outline="")
+        self.picture = c.create_image(60 * k, 196 * k, anchor="nw")
+        self.message = self.word(420, 436, "", 13, DIM, justify="center")
+        self.box(840, 176, 1050, 290, 18, fill="#1f2022", outline="")
+        r = 33
+        self.control("play", self.disc(880, 336, r, fill=KEY, outline=EDGE, width=2),
+                     (c.create_polygon([v * k for v in (871, 325, 871, 347, 891, 336)], fill=BLUE),
+                      c.create_rectangle(864 * k, 320 * k, 897 * k, 352 * k, outline=BLUE, width=max(1, 1.5 * k))))
+        self.control("fn1", self.disc(1010, 336, r, fill=KEY, outline=EDGE, width=2), (self.word(1010, 336, "Fn1", 12),))
+        cx, cy = 945, 480
+        dial = self.disc(cx, cy, 98, fill="#1e1f21", outline="#4a4b51", width=2)
+        ticks = [self.line(cx + 90 * math.cos(t), cy + 90 * math.sin(t), cx + 97 * math.cos(t), cy + 97 * math.sin(t), fill="#55565c")
+                 for t in (math.radians(d) for d in range(0, 360, 10))]
+        self.control("dial", dial, ticks, wheel=lambda d: self.send("turn", d),
+                     press=lambda on, e: on and self.send("turn", 1 if e.x > cx * k else -1))
+        self.disc(cx, cy, 82, fill=EDGE, outline="")
+        box = [v * k for v in (cx - 78, cy - 78, cx + 78, cy + 78)]
+        marks = {
+            "up": (45, [self.word(cx, cy - 55, "+/\u2212", 13)]),
+            "left": (135, [self.word(cx - 55, cy, "[\u00b7\u00b7\u00b7]", 12)]),
+            "down": (225, [self.disc(cx, cy + 55, 9, outline=INK, width=max(1, 2 * k)), self.line(cx, cy + 55, cx, cy + 49),
+                           self.line(cx, cy + 55, cx + 5, cy + 55)]),
+            "right": (315, [c.create_polygon([v * k for v in (cx + 57, cy - 13, cx + 48, cy + 2, cx + 55, cy + 2, cx + 51, cy + 14,
+                                                               cx + 63, cy - 3, cx + 56, cy - 3, cx + 61, cy - 13)], fill=INK)])}
+        for name, (start, items) in marks.items():
+            arc = c.create_arc(box, start=start, extent=90, fill=KEY, outline=EDGE, width=2)
+            for item in items:
+                c.tag_raise(item)
+            self.control(name, arc, items)
+        self.control("ok", self.disc(cx, cy, 31, fill="#44454b", outline=EDGE, width=2), (self.word(cx, cy, "OK", 14),))
+        self.control("menu", self.disc(880, 628, r, fill=KEY, outline=EDGE, width=2), (self.word(880, 628, "MENU", 10),))
+        self.control("info", self.disc(1010, 628, r, fill=KEY, outline=EDGE, width=2), (self.word(1010, 628, "INFO", 10),))
+
+    # -- the panel beside it
+    def panel(self):
+        T, ttk, k = self.T, self.ttk, self.k
+        style = ttk.Style()
+        style.theme_use("clam")
+        style.configure(".", background=BACK, foreground=INK, fieldbackground=KEY, bordercolor="#3b3c41", troughcolor=EDGE,
+                        lightcolor=BACK, darkcolor=BACK, arrowcolor=INK, insertcolor=INK)
+        style.configure("TLabelframe", background=BACK, bordercolor="#3b3c41")
+        style.configure("TLabelframe.Label", background=BACK, foreground=BLUE)
+        style.configure("TButton", background=KEY, padding=round(4 * k))
+        self.tk.option_add("*TCombobox*Listbox.background", KEY)
+        self.tk.option_add("*TCombobox*Listbox.foreground", INK)
+        style.map("TButton", background=[("active", "#46474d")])
+        style.map("TCheckbutton", background=[("active", BACK)], indicatorcolor=[("selected", KEY_ON), ("!selected", KEY)])
+        style.map("TCombobox", fieldbackground=[("readonly", KEY)], foreground=[("readonly", INK)])
+        side = ttk.Frame(self.tk)
+        side.grid(row=0, column=1, sticky="ns", padx=10, pady=(8, 0))
+
+        def group(title):
+            f = ttk.LabelFrame(side, text=title, padding=round(6 * k))
+            f.pack(fill="x", pady=(0, round(7 * k)))
+            return f
+
+        def check(parent, text, command, on=False):
+            v = T.BooleanVar(value=on)
+            b = ttk.Checkbutton(parent, text=text, variable=v, command=lambda: command(v.get()), takefocus=0)
+            b.pack(anchor="w")
+            return v
+
+        def hold(parent, text, name):
+            b = ttk.Button(parent, text=text, takefocus=0)
+            b.pack(side="left", expand=True, fill="x", padx=2, pady=2)
+            b.bind("<ButtonPress-1>", lambda e: self.touch(name, True))
+            b.bind("<ButtonRelease-1>", lambda e: self.touch(name, False))
+            return b
+
+        f = group("Front of the camera")
+        row = ttk.Frame(f)
+        row.pack(fill="x")
+        ttk.Button(row, text="\u25c0", width=3, takefocus=0, command=lambda: self.send("ring", -4)).pack(side="left", padx=2)
+        ring = ttk.Label(row, text="lens ring", anchor="center")
+        ring.pack(side="left", expand=True, fill="x")
+        ttk.Button(row, text="\u25b6", width=3, takefocus=0, command=lambda: self.send("ring", 4)).pack(side="left", padx=2)
+        for event, d in (("<Button-4>", 4), ("<Button-5>", -4)):
+            ring.bind(event, lambda e, d=d: self.send("ring", d))
+        ring.bind("<MouseWheel>", lambda e: self.send("ring", 4 if e.delta > 0 else -4))
+        row = ttk.Frame(f)
+        row.pack(fill="x")
+        hold(row, "Fn2", "fn2")
+        v = T.BooleanVar()
+        ttk.Checkbutton(row, text="lever", variable=v, command=lambda: self.send("plug", "lever", v.get()), takefocus=0).pack(side="left", padx=4)
+
+        f = group("Connections")
+        self.cables = {n: check(f, t, lambda on, n=n: self.send("plug", n, on)) for n, t in
+                       (("usb", "USB to a computer"), ("hdmi", "HDMI television"), ("av", "AV cable"))}
+        row = ttk.Frame(f)
+        row.pack(fill="x", pady=(4, 0))
+        ttk.Label(row, text="Viewfinder").pack(side="left")
+        self.finder = ttk.Combobox(row, values=("none", "VF-2", "VF-3", "VF-4"), width=6, state="readonly", takefocus=0)
+        self.finder.set("none")
+        self.finder.pack(side="right")
+        self.finder.bind("<<ComboboxSelected>>", self.fit_finder)
+        row = ttk.Frame(f)
+        row.pack(fill="x")
+        hold(row, "Viewfinder button", "vf-button")
+        check(f, "Memory card", lambda on: self.send("card", on), True)
+
+        f = group("In front of the lens")
+        for text, a, b, at, command in (("Brightness", 1.3, 4.7, 3.18, lambda v: self.send("light", 10 ** float(v))),
+                                        ("Subject position", 970, 1150, 1050, lambda v: self.send("distance", round(float(v))))):
+            ttk.Label(f, text=text).pack(anchor="w")
+            ttk.Scale(f, from_=a, to=b, value=at, command=command, takefocus=0).pack(fill="x")
+
+        f = group("Files and settings")
+        ttk.Button(f, text="Take out the battery", takefocus=0, command=lambda: self.send("battery")).pack(fill="x", pady=2)
+        ttk.Button(f, text="Save photos to a folder...", takefocus=0, command=self.export).pack(fill="x", pady=2)
+        ttk.Button(f, text="Factory reset and empty card...", takefocus=0, command=self.reset).pack(fill="x", pady=2)
+        ttk.Checkbutton(f, text="Mute", variable=self.muted, takefocus=0).pack(anchor="w")
+        self.speed = ttk.Label(side, foreground=DIM)
+        self.speed.pack(anchor="w")
+        self.log = T.Text(side, width=30, height=3, wrap="word", bg=EDGE, fg=DIM, relief="flat", highlightthickness=0, padx=6, pady=4, state="disabled",
+                          font="TkDefaultFont", takefocus=0)
+        self.log.pack(fill="both", expand=True)
+
+    # -- using it
+    def touch(self, name, on):
+        """Press or release a control, and show it."""
+        if name == "power" and on and self.state != "gone" and not self.process.is_alive():
+            return self.start()                             # after a crash
+        if name in self.pressed:
+            shape, colour = self.pressed[name]
+            self.c.itemconfig(shape, fill=KEY_ON if on else colour)
+        self.send("shutter", on) if name == "shutter" else self.send("button", name, on)
+
+    def key(self, name, on):
+        """Keyboards repeat a held key as release-press pairs, so a release counts only if no press follows."""
+        if on:
+            if name in self.releases:
+                self.tk.after_cancel(self.releases.pop(name))
+            elif not self.toggles.get(name):
+                self.toggles[name] = True
+                self.touch(name, True)
+        elif self.toggles.get(name) and name not in self.releases:
+            def done():
+                self.releases.pop(name, None)
+                self.toggles[name] = False
+                self.touch(name, False)
+            self.releases[name] = self.tk.after(40, done)
+
+    def raise_flash(self, on, _):
+        if on:
+            up = self.toggles["flash-up"] = not self.toggles.get("flash-up")
+            self.c.move(self.flash_knob, (44 if up else -44) * self.k, 0)
+            self.send("plug", "flash-up", up)
+
+    def turn_mode(self, i, quiet=False):
+        self.mode = (i - 1) % 9 + 1
+        self.c.itemconfig(self.mode_now, text=MODES[self.mode])
+        for n, w in enumerate(self.mode_words, 1):
+            self.c.itemconfig(w, fill=BLUE if n == self.mode else DIM)
+        if not quiet:
+            self.send("mode", self.mode)
+
+    def fit_finder(self, _=None):
+        old, new = getattr(self, "fitted", None), self.finder.get().lower().replace("-", "")
+        new = None if new == "none" else new
+        if old:
+            self.send("plug", old, False)
+        if new:
+            self.send("plug", new, True)
+        self.fitted = new
+        self.c.itemconfig(self.shoe, text=self.finder.get() if new else "accessory port", fill=INK if new else DIM)
+        self.finder.selection_clear()
+
+    def export(self):
+        from tkinter import filedialog
+        folder = filedialog.askdirectory(title="Save the camera's files in...")
+        if folder:
+            self.send("export", folder)
+
+    def reset(self):
+        from tkinter import messagebox
+        if messagebox.askokcancel("Factory reset", "This erases the emulated camera's settings, its internal memory and the "
+                                  "photos on its card. Photos you have already saved are not touched.", icon="warning"):
+            if os.path.exists(STATE):
+                os.remove(STATE)
+            self.send("reset")
+            for v in self.cables.values():
+                v.set(False)
+
+
+def show_folder(path):
+    os.makedirs(path, exist_ok=True)
+    if sys.platform == "win32":
+        os.startfile(path)
+    else:
+        subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", path])
+
+
+def ask_firmware(tk):
+    from tkinter import filedialog
+    return filedialog.askopenfilename(parent=tk, title="Choose the XZ-2 v1.3 update file, or 00_MAIN from san_probe.py",
+                                      filetypes=[("Firmware", "*.bin *.BIN"), ("All files", "*")])
+
+
+def test_child(pipe):
+    """Two ARM instructions, to see that the CPU emulator is there and works."""
+    u = x.Uc(x.UC_ARCH_ARM, x.UC_MODE_ARM)
+    u.mem_map(0, 0x1000)
+    u.mem_write(0, bytes.fromhex("2a00a0e3" "010080e2"))   # mov r0, #42; add r0, r0, #1
+    u.emu_start(0, 8)
+    pipe.send(u.reg_read(x.A.UC_ARM_REG_R0))
+
+
+def self_test(tk):
+    """For checking a build without firmware: window, pictures, second process and CPU emulator. Exit code 0 = good."""
+    from PIL import Image
+    Window.start = lambda self: (setattr(self, "pipe", mp.Pipe()[0]), setattr(self, "process", mp.current_process()))
+    w = Window(tk, "")
+    w.state = "on"
+    w.show(Image.new("RGB", w.screen, "gray"))
+    tk.update()
+    mine, theirs = mp.Pipe()
+    child = mp.Process(target=test_child, args=(theirs,))
+    child.start()
+    theirs.close()
+    try:
+        good = mine.poll(60) and mine.recv() == 43
+    except EOFError:
+        good = False
+    child.join(10)
+    sys.exit(0 if good else 1)
+
+
+def main():
+    import tkinter
+    if len(sys.argv) > 1 and sys.argv[1] in ("-h", "--help"):
+        return print(__doc__)
+    tk = tkinter.Tk()
+    if sys.argv[1:] == ["--self-test"]:
+        return self_test(tk)
+    try:
+        with open(CONFIG) as f:
+            path = json.load(f).get("firmware", "")
+    except (OSError, ValueError):
+        path = ""
+    if len(sys.argv) > 1:
+        path = sys.argv[1]
+    if not os.path.isfile(path):
+        tk.withdraw()
+        from tkinter import messagebox
+        messagebox.showinfo("om-san-emu", "Choose your XZ-2 version 1.3 update file (SAN_E_531_1300_0000_0000.bin).\n\n"
+                            "The firmware is not included. You only need to do this once.")
+        path = ask_firmware(tk)
+        if not path:
+            return
+        tk.deiconify()
+    w = Window(tk, os.path.abspath(path))
+    tk.mainloop()
+    if w.path:
+        os.makedirs(HOME, exist_ok=True)
+        with open(CONFIG, "w") as f:
+            json.dump({"firmware": w.path}, f)
+    if w.process.is_alive():
+        w.process.terminate()
+
+
+if __name__ == "__main__":
+    mp.freeze_support()
+    try:
+        main()
+    except Exception:
+        note_error(traceback.format_exc())
+        raise

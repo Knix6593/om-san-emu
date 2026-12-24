@@ -17,7 +17,8 @@ Addresses are for v1.3 only. Hardware by subsystem: [Architecture map](xz2-archi
 | 0xA00D0000, 0xA00E0000 | unidentified | |
 | 0xB0000000 | data TCM (CP15 c9) | 0x12B0 |
 | 0xE1000000 | USB controller | |
-| 0xE1100000, 0xE1140000 | polled ready/busy pairs, unidentified | 0x20274 |
+| 0xE1100000 | I2C controller, laid out like Samsung's S3C block | 0x1E7A8 |
+| 0xE1140000 | polled ready/busy pair, probably a second one | 0x20274 |
 | 0xE1E00000 | interrupt controller (at 0xF0040000 on the SP-550UZ) | handler 0x7DC |
 | 0xE1E01000 | six timers, 0x10 apart | 0x2C64 |
 | 0xF0030070-E0 | memory fill | 0x25364 |
@@ -36,7 +37,9 @@ The reset code is at 0x640 and 0xFB8.
 ## Second processor
 13,856 bytes of ARM code at image offset 0x9E1D24, with its own vector table, linked at 0. Copied to 0x90000000 by
 0x64FBBC, released by bit 2 of 0xF0000814 (0x64FC00), signals the main processor by interrupt 93 (0x64FC74). Its
-interrupt controller is at 0xE1E00200. Role unknown. The emulator reports it as idle (0xFFFF at 0x18000300 and
+interrupt controller is at 0xE1E00200. It runs the image stabiliser: its code reads two gyro channels over the serial
+link at 0xE1E02400 (commands 0x78000000 and 0x7C000000, reply marked 0x53), filters them and feeds the block at
+0xA00E8200. The emulator reports it as idle (0xFFFF at 0x18000300 and
 0x18000204).
 
 ## Flash
@@ -55,6 +58,7 @@ interrupt controller is at 0xE1E00200. Role unknown. The emulator reports it as 
 | 8 | 0x69 | 0 | internal memory, 0xA000 sectors |
 | 9 | 0x69 | 0xA000 | ND1 |
 | 0xB | 0x69 | 0x18600 | ND2 |
+| | 0x69 | 0x22E00 | user settings (menu, exposure, functions); losing them gives ISO 8000 and -3.0 EV |
 
   Partition 0x65 holds boot info (`0IPI`) and 0x66 the main program; the latter is inferred from the updater.
 - The boot loader, which is not in the update file, must leave partitions 0x68 + 0x6C at 0x6FFBF000 (with a `NAND`
@@ -83,7 +87,15 @@ interrupt controller is at 0xE1E00200. Role unknown. The emulator reports it as 
   3/1 and 3/2 switch state, 3/A battery, F/4 event acknowledged. State block 0x6FCB8000 (pointer at 0x6FE097A4).
 - Sensor ADC: 0xF01502C0-0xF01502D0, two 12-bit channels per register, read by 0x11D7E8. Channel 9 (0xF01502D0 high half)
   is the battery, compared as value >> 4 with AB A6 A3 A0 8B 88 81. Channel 8 is battery temperature.
-- Clock-chip link 0xE1E02400.
+- 0xE1E02400: serial link to the gyro sensor (an earlier note called it the clock chip).
+
+## Clock and backup
+- Time in the main chip: 0x80000080 new value, +4 now, +0xC bits 0-1 = take the new value. Seconds since 1970, local time.
+- A chip at I2C address 0x30 (8-bit) keeps time and flags on the backup battery. Registers 0x0B-0x10: second, minute,
+  hour, day, month * 8, year - 2000. The camera reads them at power-on (0x2BC4C0) and writes them at power-off.
+- Register 0x0A: bit 1 = date has been set; bit 3 = year is after 2060; bit 0 = assumed to mean "power was never
+  lost". With bit 0 clear the camera forgets the date and asks for it again.
+- First-time setup is language, date, home city, and comes up at every start until it is finished.
 
 ## Modelled and guessed
 The header of `xz2_boot.py` lists both. Memory sizes of the TCM and the ratio of tick rate to code speed are guesses.

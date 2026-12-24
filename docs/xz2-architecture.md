@@ -171,5 +171,6 @@ In playback the decoder writes a ring of lines and the resizer follows in bands 
 
 ## Not understood or not modelled
 Movie encoder (REC shows, nothing is saved), raw development registers (0xF0110000), HDMI copy protection, MTP and
-printing, USB writes, aperture position sensor, wireless flash, the second processor's role, switch bit 9. After
+printing, USB writes, aperture position sensor, wireless flash, touch screen, the image stabiliser (it has a processor of
+its own), switch bit 9. In the emulator REC does not stop once started. After
 power-off the emulated lens stops at 473 instead of 427; not investigated.

@@ -8,7 +8,7 @@ PC, from reset, with the hardware around it modelled in Python.
 > related to flatpanda's om-emu. Nothing here writes to a camera. A good run in the emulator says **nothing** about
 > whether a modified file is safe to flash.
 
-![USB, HDMI, AV, viewfinder, internal memory and jammed lens](images/connections.png)
+![The camera window](images/gui.png)
 
 *The picture is a drawn test chart, because there is no image sensor. The menus, icons, file handling and exposure
 numbers come from the firmware.*
@@ -17,6 +17,7 @@ numbers come from the firmware.*
 
 | Area | State |
 |---|---|
+| Window | A camera you can click, at about real-time speed on a normal PC |
 | Start-up | Cold boot to the shooting screen, including the real lens start-up |
 | Controls | Every button, dial, ring and switch is mapped |
 | Shooting | Metering, autofocus, zoom, taking a photo, saving a JPEG with EXIF, playback |
@@ -29,21 +30,36 @@ numbers come from the firmware.*
 **Not done:** movie recording, raw development, MTP, printing, writing to the camera over USB, HDMI copy protection,
 accessories other than viewfinders.
 
+## The program for Windows
+
+`om-san-emu.exe` is one file that needs no installation, no Python and no internet. You still need your own firmware file
+(next section). Two ways to get it:
+
+- **Download** it from the [releases page](https://github.com/Knix6593/om-san-emu/releases), if one is there. GitHub builds it from
+  this source with `.github/workflows/windows.yml`.
+- **Build** it: with Python 3 from [python.org](https://www.python.org/downloads/) installed, double-click `build_exe.bat`. The result is
+  `dist\om-san-emu.exe`. Only the build needs the internet.
+
+It is not signed, so Windows may show "Windows protected your PC" (More info > Run anyway), and some virus scanners distrust
+programs packed this way. If it stops working, look in `errors.txt` in the settings folder (File menu).
+
 ## You need your own firmware
 
 This repository contains no Olympus code, sounds or fonts, and please don't post any in issues or pull requests.
 
 1. Get the XZ-2 version 1.3 update file, `SAN_E_531_1300_0000_0000.bin`.
-2. Install Python 3 and the two packages:
+2. Without the `.exe`: install Python 3 and the two packages:
    ```
    py -m pip install -r requirements.txt
    ```
-3. Split the update into its records:
+   Python must include tkinter for the window. The Windows and macOS installers from python.org do; on Linux, install
+   `python3-tk`.
+3. For the command line only, split the update into its records (the window takes the update file as it is):
    ```
    py san_probe.py SAN_E_531_1300_0000_0000.bin --split split
    ```
 
-On Linux and macOS, type `python3` instead of `py`. The emulator needs these three files, and refuses a different main
+On Linux and macOS, type `python3` instead of `py`. The command line needs these three files, and refuses a different main
 program because every address in it is specific to v1.3:
 
 | File | SHA-256 |
@@ -52,13 +68,35 @@ program because every address in it is specific to v1.3:
 | `01_ND1_00B95DBC.bin` | `d543d0d7c0587a719638148cccaca526b48eab8be1dbeffe427f7f2884d65727` |
 | `02_ND2_02516A1C.bin` | `990b317de79b8566dbf7b89353c3228816372bfc2ca3e1e6de11f1591f0b1918` |
 
-## Take a photo and play it back
+## The camera window
+
+```
+py camera_gui.py
+```
+
+or start `om-san-emu.exe`. Choose the update file (or `00_MAIN` from step 3) when it asks. The first start takes about 20 seconds, because the
+camera goes through its own first-time setup: language, date and home city. After that it starts in a few seconds.
+
+- **Click** the buttons, or use the keyboard: arrows, Enter = OK, Esc = MENU, P = playback, I = INFO, Space = shutter,
+  F = focus only, + and - = zoom, [ and ] = rear dial, 1 and 2 = Fn1 and Fn2. The status line names whatever the mouse is over.
+- **Shutter:** a click focuses and shoots. Right-click and hold only focuses.
+- **Dials:** turn them with the mouse wheel. On the mode dial you can also click a mode.
+- **Panel on the right:** front controls, cables, viewfinder, card, light, focus distance, and saving your photos.
+- **If it gets stuck,** take out the battery and switch it on again. The movie button does this for now.
+
+Settings, internal memory and card are kept in `.om-san-emu` in your home folder. The clock follows your PC. Sounds play
+when they are complete, so slideshow music is only heard after it stops.
+
+## From the command line
+
+Useful for experiments that must repeat exactly, and for logs.
 
 ```
 py xz2_boot.py split/00_MAIN_00000000.bin --nd1 split/01_ND1_00B95DBC.bin --nd2 split/02_ND2_02516A1C.bin --camera-ms 11000 --press half@2000+2500 --press shutter@4200+300 --press play@7500 --out shot
 ```
 
-It takes a minute or two. Then look at `shot/view.png` (the screen), `shot/card/` (the photo) and `shot/sound/`.
+It takes a minute or two; add `--live` to make it several times faster, at the price of no two runs being exactly the
+same. Then look at `shot/view.png` (the screen), `shot/card/` (the photo) and `shot/sound/`.
 
 ![Live view, focus, review, playback, histogram and index](images/photo_and_playback.png)
 
@@ -77,6 +115,8 @@ connected unless you give a hold time:
 | `--light 40000` | scene brightness |
 | `--jammed-lens` | see the camera's own error handling |
 
+![USB, HDMI, AV, viewfinder, internal memory and jammed lens](images/connections.png)
+
 ## Documentation
 
 - [Architecture map](docs/xz2-architecture.md): registers, interrupts and firmware functions, by subsystem
@@ -93,8 +133,8 @@ This work was done with AI assistance: Claude, by Anthropic, wrote the code and 
 
 ## Plans
 
-1. Movie encoder, and the second processor's role
-2. A window laid out like the camera, with clickable controls
+1. Raw (ORF) files and movie recording
+2. The touch screen, and the image stabiliser's own processor
 3. A common layer for other Sanyo-built Olympus models, such as the SP-550UZ
 
 ## Credits
