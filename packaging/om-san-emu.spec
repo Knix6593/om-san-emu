@@ -24,3 +24,17 @@ exe = EXE(
     console=False,
     upx=False,
 )
+
+if os.name == "nt":
+    # PyInstaller's launcher asks Windows for Control Flow Guard, which ends any program that jumps into code it made
+    # itself. Unicorn works that way (0xC0000409 at the first instruction), so this program must go without, as Python does.
+    import pefile
+    with pefile.PE(exe.name, fast_load=True) as pe:
+        pe.OPTIONAL_HEADER.DllCharacteristics &= ~0x4000    # IMAGE_DLLCHARACTERISTICS_GUARD_CF
+        flags, at = pe.OPTIONAL_HEADER.DllCharacteristics, pe.OPTIONAL_HEADER.get_field_absolute_offset("DllCharacteristics")
+        at_sum = pe.OPTIONAL_HEADER.get_field_absolute_offset("CheckSum")
+        total = pe.generate_checksum()
+    with open(exe.name, "r+b") as f:
+        for where, value, size in ((at, flags, 2), (at_sum, total, 4)):
+            f.seek(where)
+            f.write(value.to_bytes(size, "little"))
