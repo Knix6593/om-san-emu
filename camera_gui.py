@@ -28,8 +28,9 @@ import wave
 import zipfile
 
 import xz2_boot as x
+import xz2_sound
 
-VERSION = "0.6"
+VERSION = "0.7"
 SOURCE = "https://github.com/Knix6593/om-san-emu"
 HERE = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))        # inside the .exe, or this folder
 HOME = os.path.join(os.path.expanduser("~"), ".om-san-emu")
@@ -172,7 +173,7 @@ class Runner:
     def __init__(self, pipe, path, post):
         self.pipe, self.m, self.plugged, self.has_card, self.mode = pipe, None, {}, True, 2
         self.light, self.focus, self.picture, self.down, self.quit = 1500.0, 1050, None, {}, False
-        self.heard, self.last, self.sent, self.usb_said, self.speed = 0, None, 0.0, 0, (time.perf_counter(), 0)
+        self.trouble, self.streaming, self.heard, self.last, self.sent, self.usb_said, self.speed = None, False, 0, None, 0.0, 0, (time.perf_counter(), 0)
         self.post = post
         self.rows, self.asleep, self.did = collections.deque(maxlen=180), 0.0, []
         self.tell("state", "loading")
@@ -187,9 +188,9 @@ class Runner:
         if self.parts is None:
             self.tell("state", "first")
             self.setup = 0
-            for _ in range(4):                              # a busy PC can make the camera miss a key
+            for left in 3, 2, 1, 0:                         # a busy PC can make the camera miss a key
                 self.first_start()
-                if self.backup[0xA] & 2:                    # date set, which is the last thing it asks for
+                if self.backup[0xA] & 2 and (self.was_reset or not left): # date set and settings filled in
                     break
                 self.parts, self.backup = None, bytearray(256)
             self.backup[0xA] |= 1                           # assumed to be the chip's "power was never lost" bit
@@ -210,13 +211,14 @@ class Runner:
         return m
 
     def first_start(self):
-        """What a new owner does: switch on, off, and on again, choose English, and set the date and home city."""
+        """What a new owner does: switch on, off, and on again, choose English, and set the date and home city. Then what
+        the factory did: Menu > Reset. Without it some settings are bare zeros (movies at 60 pictures a second, picture mode Vivid)."""
         def run(ms):
             end, before = m.ms + ms, m.ms
             while m.ms < end:
                 m.run(5, until_ms=min(end, m.ms + 200))
                 self.setup, before = self.setup + m.ms - before, m.ms
-                self.tell("setup", min(99, self.setup // 270))
+                self.tell("setup", min(99, self.setup // 410))
 
         def off():
             m.press("power", m.ms + 1, 150)
@@ -233,7 +235,11 @@ class Runner:
         for key in ("ok", *("up", "right") * 4, "up", "ok", "ok"):
             m.press(key, m.ms + 10)
             run(550)
-        run(1500)
+        run(3500)
+        for key, wait in (("menu", 2500), ("ok", 700), ("down", 700), ("ok", 900), ("ok", 900), ("up", 700), ("ok", 2500), ("menu", 1000)):
+            m.press(key, m.ms + 10)
+            run(wait)
+        self.was_reset = bytes(m.uc.uc.mem_read(x.LabCamera.MOVIE_SIZE, 1)) == b"\1"
         off()
 
     def tell(self, *what):
@@ -351,15 +357,29 @@ class Runner:
     def news(self):
         """Whatever the window should hear about."""
         m, now = self.m, time.perf_counter()
-        while m.sounds:                                     # a sound goes out when it is complete
-            size = len(m.sounds[0][3])
+        while m.sounds:                                     # a sound goes out when it is complete, a long one in pieces
+            size, (_, rate, channels, data) = len(m.sounds[0][3]), m.sounds[0]
+            if len(m.sounds) == 1 and m.playing and size > rate * channels * (0.2 if self.streaming else 0.8):
+                self.streaming, self.heard = True, 0
+                self.tell("stream", rate, channels, bytes(data))
+                data.clear()
+            if len(m.sounds) == 1 and m.playing and self.streaming:
+                break
             if len(m.sounds) == 1 and m.playing and (size != self.heard or not size):
                 self.heard = size                           # still growing
                 break
             _, rate, channels, data = m.sounds.pop(0)
             self.heard = 0
-            if data:
+            if self.streaming:
+                self.streaming = False
+                self.tell("stream", rate, channels, bytes(data))
+                self.tell("stream", 0, 0, b"")
+            elif data:
                 self.tell("sound", rate, channels, bytes(data))
+        trouble = m.movie and (m.movie.error or m.movie.lost and "this PC is too slow for some of the movie's pictures; they were left out")
+        if trouble and trouble != self.trouble:
+            self.tell("log", f"Movie: {trouble}")
+        self.trouble = trouble
         for ms, text in m.usb.log[self.usb_said:]:
             self.tell("log", f"USB: {text}")
         self.usb_said = len(m.usb.log)
@@ -466,7 +486,7 @@ KEYS = {"Up": "up", "Down": "down", "Left": "left", "Right": "right", "Return": 
 HINTS = {"up": "Up: exposure compensation  [arrow keys]", "down": "Down: drive mode and self-timer  [arrow keys]",
          "left": "Left: focus area  [arrow keys]", "right": "Right: flash  [arrow keys]", "ok": "OK  [Enter]",
          "menu": "MENU  [Esc]", "info": "INFO  [I]", "play": "Playback  [P]", "fn1": "Fn1  [1]",
-         "movie": "Movie: not working yet. The camera gets stuck in REC; take out the battery to get out  [R]", "power": "Power: click to switch on or off",
+         "movie": "Movie: click to start and to stop recording  [R]", "power": "Power: click to switch on or off",
          "shutter": "Shutter: click to focus and shoot  [Space]; right-click and hold to focus only  [F]",
          "tele": "Zoom in: hold  [+]", "wide": "Zoom out: hold  [-]",
          "dial": "Rear dial: turn it with the mouse wheel, or click its left or right edge  [ and ]",
@@ -479,6 +499,7 @@ class Window:
         from tkinter import ttk
         self.T, self.ttk, self.tk, self.path = T, ttk, tk, path
         self.k = k = max(0.55, min(1.0, (tk.winfo_screenheight() - 150) / 730, (tk.winfo_screenwidth() - 290) / 1090))
+        self.speaker = None
         self.folder, self.shots, self.pressed = tempfile.TemporaryDirectory(ignore_cleanup_errors=True), queue.Queue(1), {}
         self.mode, self.toggles, self.state, self.photo = 2, {}, "loading", None
         self.releases, self.closing, self.muted, self.pc = {}, False, T.BooleanVar(value=False), 0
@@ -592,6 +613,8 @@ class Window:
         elif what == "sound":
             if not self.muted.get():
                 play(*a, self.folder.name)
+        elif what == "stream":
+            self.stream(*a)
         elif what == "speed":
             self.speed.config(text=f"Speed: {a[0]:.0%} of a real camera")
         elif what == "pc":
@@ -616,7 +639,7 @@ class Window:
         if text:
             self.say_on_screen(text)
         if state == "first":
-            self.hint.config(text="First start: the camera sets itself up, switching off and on a few times. This takes about 20 seconds, longer on a slow PC.")
+            self.hint.config(text="First start: the camera sets itself up, switching off and on a few times. This takes about 30 seconds, longer on a slow PC.")
         elif state == "on":
             self.hint.config(text="Ready. Point at a control to see what it does.")
         if state == "refused":
@@ -632,6 +655,15 @@ class Window:
         elif state == "gone":
             if not self.closing:                            # after "factory reset"
                 self.start()
+
+    def stream(self, rate, channels, data):
+        """A movie's sound, while it is playing."""
+        if rate and not self.muted.get():
+            self.speaker = self.speaker or xz2_sound.Stream(rate, channels)
+            self.speaker.write(data)
+        elif self.speaker:
+            self.speaker.close()
+            self.speaker = None
 
     def note(self, text):
         self.log.config(state="normal")
@@ -990,9 +1022,16 @@ def test_child(pipe):
         m.uc.going = False
         pipe.send(f"speed {x.LiveUc.SPEED:.0f} rounds per ms ({x.REFERENCE} on the tuning PC), {x.LiveUc.TICK * 1000:.2f} ms per camera ms")
         pipe.send(f"ran {m.ms} ms, {m.r(0)} rounds, {m.stop_reason}")
-        import xz2_image, xz2_stabiliser                    # not needed before the first photo: are they in the package?
+        import xz2_image, xz2_movie, xz2_stabiliser      # not needed at the start: are they in the package?
         frame = xz2_image.develop(xz2_image.sensor_frame(*x.scene(None)))
         pipe.send(f"raw picture developed: {frame.shape[1] // 2} x {frame.shape[0]}; {xz2_stabiliser.__name__} found")
+        size, picture = xz2_movie.test()
+        pipe.send(f"movie picture encoded to {size} bytes and decoded to {picture}")
+        sound = xz2_sound.Stream(48000, 2)
+        sound.write(bytes(960))
+        sound.close()
+        sound.thread.join(5)
+        pipe.send(f"sound output: {sound.error or 'works'}")
         pipe.send(m.ms >= 200 and m.r(0) > 1000)
     except Exception:
         pipe.send(traceback.format_exc())

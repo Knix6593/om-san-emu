@@ -49,13 +49,13 @@ def unpack12(rows):
 
 
 def expose(rgb, gain=1.0):
-    """The raw frame, packed, that the sensor would give for an sRGB picture (numpy, lines x columns x 3)."""
+    """The raw frame, 16 bits per pixel, that the sensor would give for an sRGB picture (numpy, lines x columns x 3)."""
     h, w = rgb.shape[:2]
     raw = np.empty((h, w), np.uint16)
     for y, x, c in ((0, 0, 0), (0, 1, 1), (1, 0, 1), (1, 1, 2)):
         v = sum(LINEAR[rgb[y::2, x::2, k]] * TO_CAMERA[c, k] for k in range(3))
         raw[y::2, x::2] = np.clip(v * (EXPOSED * gain * (WHITE - BLACK) / BALANCE[c]) + BLACK, 0, WHITE)
-    return pack12(raw)
+    return raw
 
 
 def develop(packed, balance=BALANCE):
@@ -104,14 +104,37 @@ def resize(pixels, w, h, box=None):
     return out
 
 
+def gain(sixths):
+    """How much more light a number of sixths of a stop is."""
+    return 2 ** (sixths / 6)
+
+
 @functools.lru_cache(2)
-def sensor_frame(name, picture):
-    """The packed raw frame for a scene; picture() gives it as an image, name tells scenes apart."""
+def correct_frame(name, picture):
+    """The raw frame for a scene, well exposed; picture() gives it as an image, name tells scenes apart."""
     from PIL import Image, ImageOps
     fit = ImageOps.fit(picture(), (RAW_W, RAW_H), Image.BICUBIC)
     return expose(np.asarray(fit.convert("RGB")))
 
 
 @functools.lru_cache(2)
-def developed_frame(name, picture):
-    return develop(sensor_frame(name, picture))
+def sensor_frame(name, picture, sixths=0):
+    """The same, packed, and that many sixths of a stop too bright or too dark."""
+    raw = correct_frame(name, picture)
+    if sixths:
+        v = np.arange(WHITE + 1, dtype=np.float32) - BLACK
+        raw = np.clip(v * gain(sixths) + BLACK + .5, 0, WHITE).astype(np.uint16)[raw]
+    return pack12(raw)
+
+
+@functools.lru_cache(2)
+def developed_frame(name, picture, sixths=0):
+    return develop(sensor_frame(name, picture, sixths))
+
+
+def brighter(image, sixths):
+    """An RGB image as it looks with that much more light."""
+    if not sixths:
+        return image
+    curve = GAMMA[np.clip(LINEAR * (gain(sixths) * 4095), 0, 4095).astype(np.uint16)]
+    return image.point(curve.tolist() * 3)

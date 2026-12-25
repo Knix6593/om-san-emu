@@ -71,6 +71,13 @@ Playback zoom cuts its piece from that 1984 x 1488 copy: resizer source address,
   line (low 13) and extra whole frames (bits 26:16); +0x588 frame within a long exposure; +0x590/+0x594 line and clock;
   +0x598/+0x59C panel line and field. 72 MHz assumed, which gives 30 fps live view and 120 fps autofocus. Mode variable
   0x6FE36B9C.
+  Bit 23 of +0 (movie modes 5 and 7): eight short vertical periods make one frame, and +0x594 counts on through them.
+- **Exposure.** Planned for a photo: 0x6FE0AAC4 microseconds, 0x6FE0AAC8 gain x 100.
+- **0xE1E02300 sensor serial bus.** Chip 0x81, 16-bit register numbers: 0x0B exposure lines, 0x0D extra frames, 0x09/0x0A gain
+  (gain = 2048 / (2048 - x), 208 = ISO 100). The gain for the next frame is sent by interrupt 64 (0xA8488), once per frame.
+- **0xF0190000 display.** +0x70 to +0x7C the picture buffers, +0x80 pitch in words, +0xA0/+0xA4 the picture's window: start
+  << 16 | length, across and down. On the camera's screen the window is 640 x 480 units from (18, 8). 4:3 live view fills
+  568 of them across, a movie 405 down.
 - **0xF0050000 metering.** +0xC0 (address / 4) contrast grid for autofocus, +0xD0 brightness grid for exposure; size in
   words in the low half of the next register; +0x24 grid shape. Read only on exposure frame 1 when +0x588 is counting.
 - **0xF0180000 image processor.** Eight channels, one hex digit each. +0..+C start, +0x10 interrupt enable, +0x18 done
@@ -84,6 +91,17 @@ Playback zoom cuts its piece from that 1984 x 1488 copy: resizer source address,
   bytes, +0x2C/30/34 output length, +0x40 error, +0x100/+0x140 quantisation tables (row by row, low byte first), +0x200/+0x300 Huffman tables.
   Resembles the Renesas SuperH JPU (unconfirmed).
 
+- **H.264 movie encoder and decoder, 0xF00C0000**, interrupt 50 (0xA85E4). Registers are listed in `xz2_movie.py`.
+  Recording: it takes every sensor picture by itself and fills a ring of 15 MB, with a table of lengths in the last 64 KB.
+  Playback: the firmware fills the ring and asks for one picture at a time. The firmware copies the parameter sets to the file
+  in steps of 4 bytes, and gives up after 66 ms without an answer.
+- **Movie settings:** 0x6FE1E545 is 1 for full HD, 5 for HD, both at 29.97 pictures a second. 0 is full HD at 59.94, which no menu
+  offers; blank settings hold it until Menu > Reset. Rates x 100 at 0xA48000.
+- **0xE0A00000 sound codec** with its own processor and 1 MB of memory at 0xE0B00000, loaded with a program for every movie.
+  Not needed: the sound is recorded without compression.
+- **Playback pace:** interrupt 112 (0xA7F28), one per screen refresh, and bit 28 of 0xF01005A0, the refresh's parity. One
+  picture lasts two.
+
 ## Lens
 - Start-up 0x104C78: focus home 0x101EB4, zoom home 0x103F2C, then extend to wide 0x101FA4.
 - **Zoom:** DC motor on two half-bridges, 0xF0090000 and +0x10: duty in bits 15:8, enable at +4. A stopped timer holds
@@ -96,8 +114,11 @@ Playback zoom cuts its piece from that 1984 x 1488 copy: resizer source address,
 - Motor speed and the far mechanical stop (1800) are guesses.
 - 0xEC3B4(?, index) reads the sensors: 0 focus home (pin 2.10), 1 zoom vane, 3 pin 2.11 (no caller found).
 - **Focus:** homes to position 527. Stepper through 0xA0050000 (wave table at +0x800; idle = bit 2 of +4 set and bit 0 of
-  +0x30 clear). Position 0x6FE08148, target 0x6FE08078, moving flag 0x6FE08064. 0xA0060000 is the same block for another
-  motor (stabiliser or aperture, unconfirmed).
+  +0x30 clear). Position 0x6FE08148, target 0x6FE08078, moving flag 0x6FE08064. 0xA0060000 is the same block for the aperture.
+- **Aperture:** a stepper on 0xA0060000 with no position sensor: driven against its open stop at the start (0x103B54), then
+  counted. Position 0x6FE08060, 100 = open to 128; coil phase 0x6FE08038. F-numbers x 10 at 0x9D678C (19 to 81), steps for each
+  at 0x9D67A8. Set by 0xEC67C(F-number), moved by 0xECA14. It closes only for the exposure. The grey (ND) filter is separate:
+  0xECBB4, flag 0x6FE080FC.
 - **Autofocus:** contrast sweep, 0x1C4C80, in the emulator from 1160 down to 957 and back to the peak.
 - Pulse motors: 0xF0089000, 0x10 apart, interrupts 1, 2, 16-19.
 
@@ -194,16 +215,19 @@ touches, +3 X and +5 Y (big-endian), +8 finger number. Interrupt pin 4.10, inter
 | 24-26 | display |
 | 28 / 29 / 30 | image processor / resizer / JPEG |
 | 38 | audio |
+| 50 | movie encoder and decoder |
 | 51 | copy engine |
 | 52, 55, 59 | USB |
+| 64 | send the sensor its gain |
 | 93 | second processor |
 | 99 | button edge |
 | 100, 101 | front ring |
+| 112 | screen refresh, movie playback |
 | 126 | HDMI |
 
 ## Not understood or not modelled
-Movie encoder (REC shows, nothing is saved), most of the raw development registers (0xF0110000), HDMI copy protection, MTP and
-printing, USB writes, aperture position sensor, wireless flash, the stabiliser's filter unit, switch bit 9. In the emulator REC does not stop once started. After
+Most of the raw development registers (0xF0110000), HDMI copy protection, MTP and
+printing, USB writes, wireless flash, the stabiliser's filter unit, switch bit 9. After
 power-off the emulated lens stops at 473 instead of 427; not investigated.
 
 ## Waits found through slow spots (2026-12-25)

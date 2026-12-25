@@ -26,9 +26,11 @@ numbers come from the firmware.*
 | Sound | Beeps, shutter and slideshow music as WAV files; voice memo recording |
 | USB | Appears as a mass-storage disk to a virtual computer, which copies the photos |
 | Video out | HDMI (1080i tested) and analogue AV |
+| Movies | Full HD and HD at 30 pictures a second with sound: recording to MOV files, playback with pause, wind and rewind |
+| Exposure | Shutter time, aperture, sensitivity and the grey filter make photos, movies and live view lighter or darker |
 | Accessory port | VF-2, VF-3 and VF-4 viewfinders |
 
-**Not done:** movie recording, the effect of exposure and colour settings on the picture, JPEG Edit (its result stays black
+**Not done:** the effect of colour settings and art filters on the picture, noise and depth of field, digital stabilisation of movies, JPEG Edit (its result stays black
 or unchanged), MTP, printing, writing to the camera over USB, HDMI copy protection,
 accessories other than viewfinders.
 
@@ -76,16 +78,17 @@ program because every address in it is specific to v1.3:
 py camera_gui.py
 ```
 
-or start `om-san-emu.exe`. Choose the update file (or `00_MAIN` from step 3) when it asks. The first start takes about 20 seconds, because the
-camera goes through its own first-time setup: language, date and home city. After that it starts in a few seconds.
+or start `om-san-emu.exe`. Choose the update file (or `00_MAIN` from step 3) when it asks. The first start takes about 30 seconds, because the
+camera goes through its own first-time setup: language, date and home city, then Menu > Reset. After that it starts in a few seconds.
 
 - **Click** the buttons, or use the keyboard: arrows, Enter = OK, Esc = MENU, P = playback, I = INFO, Space = shutter,
   F = focus only, + and - = zoom, [ and ] = rear dial, 1 and 2 = Fn1 and Fn2. The status line names whatever the mouse is over.
 - **Shutter:** a click focuses and shoots. Right-click and hold only focuses.
 - **Touch screen:** click the camera's screen to tap it, and drag to swipe.
 - **Dials:** turn them with the mouse wheel. On the mode dial you can also click a mode.
+- **Movies:** click the red button to start and to stop. In playback, OK plays and pauses, left and right wind.
 - **Panel on the right:** front controls, cables, viewfinder, card, what is in front of the lens (colour bars or a bird, light, distance), and saving your photos.
-- **If it gets stuck,** take out the battery and switch it on again. The movie button does this for now.
+- **If it gets stuck,** take out the battery and switch it on again.
 
 On a slow PC the camera runs slower than the real one instead of failing; the speed is shown at the lower right.
 **Help > Save speed report** writes `speed.txt`, which shows second by second where the time went.
@@ -152,8 +155,7 @@ This work was done with AI assistance: Claude, by Anthropic, wrote the code and 
 ## Plans
 
 1. A survey of other Sanyo-built Olympus models, from the C-700 to the XZ-10, and then a common layer for them
-2. Movie recording
-3. The aperture position sensor
+2. JPEG Edit, and what the colour settings do
 
 ## Credits
 
@@ -163,8 +165,12 @@ This work was done with AI assistance: Claude, by Anthropic, wrote the code and 
   a close relative
 - [om-firmware-index](https://github.com/Knix6593/om-firmware-index): the list of update files
 - [Unicorn Engine](https://www.unicorn-engine.org/): the CPU emulator
+- [PyAV](https://github.com/PyAV-Org/PyAV), with [FFmpeg](https://ffmpeg.org/) and [x264](https://www.videolan.org/developers/x264.html): H.264 for movies
 
 ## Licence
 
 Code and documentation: [GPL-2.0](LICENSE). Olympus and other product names belong to their owners. The screenshots
 show the camera's own interface, for illustration, and are not covered by this licence.
+
+`om-san-emu.exe` also contains the libraries that come with PyAV. FFmpeg is built there under version 3 of the GPL, while
+this project and Unicorn are under version 2 only. Do not pass the .exe on until that is settled; running from source is not affected.

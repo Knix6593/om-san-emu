@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """xz2_boot.py - runs the Olympus XZ-2 v1.3 main program (00_MAIN_00000000.bin) in Unicorn.
 
-    py -m pip install unicorn pillow numpy
+    py -m pip install unicorn pillow numpy av
     py xz2_boot.py 00_MAIN_00000000.bin --nd1 01_ND1_00B95DBC.bin --nd2 02_ND2_02516A1C.bin --camera-ms 4000 --out boot_out
 
 With both flash records it reaches the shooting screen. A blank virtual camera is powered on once so the
@@ -13,7 +13,7 @@ Take a photo (hold half-press for autofocus, then full press), then play it back
     ... --camera-ms 11000 --press half@2000+2500 --press shutter@4200+300 --press play@7500 --out shot
 
 Files the firmware saves are copied to shot/card/ (or shot/internal/ with --no-card), every sound it plays to
-shot/sound/. view.png is what the screen in use shows at the end. Cables are plugged in like buttons, and stay in
+shot/sound/. A movie is started and stopped with --press movie@... view.png is what the screen in use shows at the end. Cables are plugged in like buttons, and stay in
 unless a time is given:
 
     --press usb@8000        a virtual computer finds the camera and copies its files to shot/usb/
@@ -26,25 +26,25 @@ Nothing is written to the firmware files or to any device.
 
 MODELLED from the firmware's own drivers: interrupt controller, six timers, memory-fill and copy engines, JPEG
 encoder and decoder (need pillow), resizer and image-processor completion, sensor timing generator, buttons, mode
-dial, rear dial, front ring, touch screen, raw development and scaling, zoom motor with encoder, end stops and vane, focus home sensor, audio engine, USB device
+dial, rear dial, front ring, touch screen, raw development and scaling, movie encoder and decoder (xz2_movie.py, needs av), the sensor's serial bus, zoom motor with encoder, end stops and vane, focus home sensor, aperture motor and grey filter, audio engine, USB device
 controller, HDMI hot-plug and EDID bus, input clock, general-purpose pins, the second processor with its own program (xz2_stabiliser.py), clock-chip link,
 display pointers and palette, flash partitions and internal memory (at the firmware's read/write calls, not the
 OneNAND chip itself), CP15 TCM registers, IRQ/SWI entry, wait-for-interrupt.
 
 STAND-INS, which invent what the camera sees:
   sensor  frame timing, an even scene of --light brightness that is sharpest at one focus position, a drawn test chart in
-          place of live view, and the same chart as raw sensor data for photos (xz2_image.py)                 --real-sensor -> live view never starts
+          place of live view and in movies, and the same chart as raw sensor data for photos (xz2_image.py). All get lighter
+          and darker with shutter time, aperture and gain                 --real-sensor -> live view never starts
   card    a blank 256 MB FAT16 card at the firmware's block read/write calls; the file system is the firmware's own
                                                                          --no-card     -> internal memory
   microphone  a 440 Hz tone
   television, computer, viewfinder   see above; the viewfinder answers at the firmware's I2C read/write calls
   The zoom motor's speed and far end stop are guesses.                   --jammed-lens -> "Zoom Error"
 
-NOT MODELLED: movie encoding (REC shows, nothing is saved), what the settings do to the picture (exposure, white
-balance, picture modes, noise), the stabiliser's filters and lens group, HDMI copy protection, printing, writing
+NOT MODELLED: what the settings do to the colours (white balance, picture modes, art filters), noise, the stabiliser's filters and lens group, HDMI copy protection, printing, writing
 to the camera over USB, remote cable, wireless flash.
 
-GUESSED: sensor-ADC readings (battery full, everything else mid-scale), TCM size, 60 Hz panel, 72 MHz sensor clock,
+GUESSED: the grey filter's strength (3 stops), the exposure a middle grey needs, sensor-ADC readings (battery full, everything else mid-scale), TCM size, 60 Hz panel, 72 MHz sensor clock,
 tick rate (one per --period code blocks, not real time), and every other register, which reads back the last value
 written. A register polled over 64 times from one place (4096 if the firmware wrote it) gets made-up changing
 values; those are the "guessed polls".
@@ -82,7 +82,7 @@ TICK_IRQ, VSYNC_IRQ, NO_IRQ = 4, 24, 0x1F
 INPUTS, PINS = 0x80000000, 0xF0080000                    # buttons, clock, power; general-purpose pins
 JPEG, CODEC, JPEG_IRQ = 0xF01B0000, 0xE0800000, 30
 COPY, COPY_IRQ = 0xF0160000, 51
-FIELD_IRQS = (25, 26)                                    # palette and overlay updates, tied to the panel refresh
+FIELD_IRQS = (25, 26, 112)                               # palette and overlay updates and movie playback, tied to the panel refresh
 INPUT_CLOCK = 512                                        # Hz, 7-bit counter in 0x80000144 (51 counts = 0.1 s)
 BUTTONS, SWITCHES = INPUTS + 0x310, INPUTS + 0x314       # both active low
 CONTROLS = {                                             # name: (register or pin port, bit)
@@ -112,7 +112,8 @@ SCALER = 0xF011A000                                      # two output sizes at +
 IMAGE, VIDEO = 0xF0180300, 0xF0190070                    # image-processor output; display's live-view buffers
 OVERLAY = (0xF0190130, 0xF0190250)                       # display's two 8-bit overlays, bottom one first
 SCREENS = (0xF00000, 0xF4B000, 0xF96000, 0xFE1000)       # 640x480, 8-bit palette index
-IO = ((0x10000000, 0x30000000), (0x70000000, 0x20000000), (0xA0000000, 0x10000000), (0xC0000000, 0x3FFFF000))
+IO = ((0x10000000, 0x30000000), (0x70000000, 0x20000000), (0xA0000000, 0x10000000), (0xC0000000, 0x20B00000),
+      (0xE0C00000, 0x1F3FF000))
 
 
 def from_ycbycr(raw, w, h, tables):
@@ -346,10 +347,12 @@ class XZ2:
         ctypes.memmove(self.host, image, len(image))
         uc.mem_map(0x90000000, 0x100000)          # second core's code window
         uc.mem_map(0xB0000000, 0x100000)          # data TCM, placed there by CP15 c9
+        uc.mem_map(0xE0B00000, 0x100000)          # the sound codec's own memory, loaded with its program for every movie
         for base, size in IO:
             uc.mmio_map(base, size, self._read, base, self._write, base)
         self.period, self.next, self.blocks = period, period, 0
         self.reg, self.first, self.repeat, self.guessed = {}, {}, {}, collections.Counter()
+        self.movie = None                                   # the H.264 encoder
         self.second, self.second_on = None, False              # the image stabiliser's processor
         self.panel = bytearray(256)                         # registers of the touch controller
         self.chips = {0x30: lambda: self.backup, 8: lambda: self.panel}
@@ -380,6 +383,7 @@ class XZ2:
             0xA00E0420: 0,                                  # start bits, clear themselves
             0xF0100598: lambda: self.reg.get(0xF0100598, 0) & ~0x3FF0000 | self.line() << 16,
             0xF010059C: lambda: self.line() << 16,
+            0xF01005A0: lambda: self.line() << 16 | (self.ms * 60 // 1000 & 1) << 28,       # a movie picture lasts two refreshes
             STATS + 0xF4: lambda: self.reg.get(STATS + 0xC0, 0), STATS + 0xFC: lambda: self.reg.get(STATS + 0xD0, 0)})
         self.exposed, self.pictures, self.decoded, self.developed = 0, {}, None, None
         self.working = []                                   # (picture work in the background, what to do when it is done)
@@ -453,9 +457,14 @@ class XZ2:
         """Panel line being drawn, 0 to 524, at an assumed 60 Hz."""
         return int(self.now() * 60 * 525 / 1000 / TICKS_MS) % 525
 
+    @property
+    def frame_lines(self):
+        """In movie mode (bit 23) eight short vertical periods make one frame."""
+        return ((self.reg.get(TIMING + 0x20, 0) >> 16 & 0x1FFF) + 1) * (8 if self.reg.get(TIMING, 0) >> 23 & 1 else 1)
+
     def frame_ticks(self):
         """Length of one sensor frame in 12 MHz ticks: (lines) x (clocks per line) at an assumed 72 MHz."""
-        lines = (self.reg.get(TIMING + 0x20, 0) >> 16 & 0x1FFF) + 1
+        lines = self.frame_lines
         clocks = (self.reg.get(TIMING + 4, 0) & 0x3FFF) + 1
         t = lines * clocks // 6
         return t if t > 2 * TICKS_MS else 33 * TICKS_MS
@@ -470,8 +479,7 @@ class XZ2:
 
     def sensor_position(self):
         """Line (upper half) and clock within the line (lower half) being read out."""
-        lines = (self.reg.get(TIMING + 0x20, 0) >> 16 & 0x1FFF) + 1
-        clocks = (self.reg.get(TIMING + 4, 0) & 0x3FFF) + 1
+        lines, clocks = self.frame_lines, (self.reg.get(TIMING + 4, 0) & 0x3FFF) + 1
         at = min(max(0, self.now() - self.frame_t0) / self.frame_ticks(), 0.99999) * lines
         return int(at) << 16 | int(at % 1 * clocks)
 
@@ -657,8 +665,9 @@ class XZ2:
                 x = x // 4 * 2 + max(0, reg(R + 0x50, 0) - 1)
                 ow = min(step // 2, reg(SCALER + 8, 0) & 0xFFFF) // 2 * 2
                 box = min(x, w - ow * fx), min(y, h - oh * fy)
-                if min(box) < 0 or at + h * pitch > RAM:
+                if min(box) < -2 or at + h * pitch > RAM:
                     return False
+                box = max(0, box[0]), max(0, box[1])
                 x0, y0 = int(box[0]) // 2 * 2, int(box[1])
                 data = np.frombuffer(self.ram, np.uint8)[at:at + h * pitch].reshape(h, pitch)[y0:y0 + int(oh * fy) + 2, x0 * 2:(x0 + int(ow * fx) + 4) * 2].copy()
                 out = resize(data, ow, oh, (box[0] - x0, box[1] - y0, box[0] - x0 + ow * fx, box[1] - y0 + oh * fy))
@@ -680,12 +689,15 @@ class XZ2:
     def band(self):
         """The resizer is told to start: override to follow what it does with a photo being developed."""
 
-    def background(self, work, then):
+    def background(self, work, then, workers=WORKERS):
         """Picture work that takes this PC longer than the camera. In live mode the camera goes on meanwhile."""
         if self.live:
-            self.working.append((WORKERS.submit(work), then))
+            self.working.append((workers.submit(work), then))
         else:
             then(work())
+
+    def movie_thumbnail(self):
+        pass
 
     def lines(self, at, w, h, pitch):
         return b"".join(ctypes.string_at(self.host + at + y * pitch, w) for y in range(h)) if w != pitch else ctypes.string_at(self.host + at, w * h)
@@ -716,6 +728,8 @@ class XZ2:
             self.pending |= 1 << JPEG_IRQ
 
         raw = self.lines(src, w * 2, h, pitch * 4)
+        if (w, h) == (160, 120):
+            raw = self.movie_thumbnail() or raw
         self.reg[JPEG + 0xA0], self.reg[JPEG + 0xB0] = 0, 1  # busy
         self.pending &= ~(1 << JPEG_IRQ)
         if h > 8:
@@ -803,7 +817,7 @@ class XZ2:
     def finish_jobs(self):
         for j in [j for j in self.jobs if j[0] <= self.ms]:
             self.jobs.remove(j)
-            self.finish(j[1])
+            j[1]() if callable(j[1]) else self.finish(j[1])
 
     def interrupt(self, pc):
         n = self.active()
@@ -1301,6 +1315,8 @@ class LabCamera(Camera):
         self.frame_ms, self.wheel = 0, 0
         self.raw_at = self.raw_first = self.tile = self.developed = self.last_band = None      # the photo being developed
         self.raw_column, self.bases, self.small = 0, {}, (None, None)
+        self.exposures, self.sensor_regs = [], {}
+        self.metered, self.shot, self.taken, self.planned = self.LEVEL, 0, 0, None          # light in live view; sixths of a stop the next and the last photo are off
         self.zoom_at, self.focus_at, self.focus_seen = 427, 60, 0               # parked, as after a normal power-off
         if lens:
             self.uc.hook_add(UC_HOOK_CODE, self._focus_sensor, None, 0xEC340, 0xEC340)
@@ -1369,6 +1385,17 @@ class LabCamera(Camera):
             super()._write(uc, off, size, v, base)
             if a == 0xF0000814:                             # bit 2: the second processor runs
                 self.second, self.second_on = None, bool(v & 4)
+            elif a >> 16 == 0xF00C:
+                if self.movie is None:
+                    from xz2_movie import Encoder
+                    self.movie = Encoder(self)
+                self.movie.write(a & 0xFFFF, v)
+            elif a == self.SENSOR_BUS + 0x18:
+                n = self.reg.get(self.SENSOR_BUS + 0xC, 0) >> 8 & 0xFF
+                sent = struct.pack("<I", v) if n > 8 else struct.pack("<II", self.reg.get(self.SENSOR_BUS + 0x14, 0), v)[:5]
+                if sent[0] == 0x81:
+                    at = sent[1] << 8 | sent[2]
+                    self.sensor_regs.update({at + i: b for i, b in enumerate(sent[3:])})
             elif a == DDC:
                 self.tv.wire(v >> 4 & 1, v >> 5 & 1)
 
@@ -1418,6 +1445,11 @@ class LabCamera(Camera):
             self._ring_edge(up)
         if self.lens:
             self._barrel()
+        if self.live and self.sensor and self.ms % 4 == 0:
+            plan = self.PICTURE, self.var(self.SHOT), self.var(self.SHOT + 4), self.var(self.IRIS)
+            if plan != self.planned:                        # the exposure is set: have the picture ready before the shutter closes
+                self.planned, self.shot = plan, self.shot_off()
+                self.prepare()
         if self.panel[2] and self.ms % 20 == 0:             # reports as long as something touches it
             self.pending |= 1 << TOUCH_IRQ
         self._audio()
@@ -1439,7 +1471,9 @@ class LabCamera(Camera):
             self._metering()
             self._picture()
         if self.frame_ms == 0:
-            self.pending |= 1 << 23                         # frame start
+            if self.movie:
+                self.movie.frame()
+            self.pending |= 1 << 23 | 1 << 64                 # frame start; time to send the sensor its new gain
         if self.frame_ms in (2, 3) and self.reg.get(ENGINE):                # live view: once per frame
             self.finish((ENGINE, RESIZER)[self.frame_ms - 2])
 
@@ -1468,6 +1502,8 @@ class LabCamera(Camera):
                 v = int(8000 * math.sin(2 * math.pi * 440 * i / self.rate))
                 ctypes.memmove(at, struct.pack("<2h", v, v), 4)
             else:
+                if not self.sounds:
+                    self.sounds.append([self.ms, self.rate, 2 - mono, bytearray()])
                 self.sounds[-1][3] += ctypes.string_at(at, 4)
         self.reg[AUDIO + 0xC4] = start + (int(self.played) % size if loop else min(size, int(self.played)))
         if int(self.played) // block != a // block:
@@ -1506,16 +1542,63 @@ class LabCamera(Camera):
     SCENE = 1500.0                                          # brightness reading per millisecond of exposure
     FOCUS_AT, FOCUS, SHARP = 1050, 0x6FE08148, 40           # stepper position of the subject; where the firmware counts it; peak width
 
+    MOVIE_SIZE = 0x6FE1E545                 # setting: 1 full HD at 30 a second, 5 HD at 30; 0 (never set) is taken as 60 a second
+    IRIS, ND = 0x6FE08060, 0x6FE080FC                       # the firmware's step count of the iris motor, 100 = open; ND filter in the way
+    SENSOR_BUS = 0xE1E02300                                 # serial port of the image sensor: chip 0x81, 16-bit register, values
+    SHOT = 0x6FE0AAC4                                       # exposure of the photo: microseconds, then gain x 100
+    F_NUMBERS = 19, 20, 23, 25, 29, 32, 36, 40, 45, 51, 57, 64, 72, 81       # x 10, at steps 0, 4, 6, 8 ... 28 (table 0x9D678C)
+
+    def var(self, a):
+        """A 32-bit variable of the firmware."""
+        return struct.unpack_from("<i", self.ram, a % RAM)[0]
+
+    def aperture(self):
+        """Light that gets through the iris and the ND filter; 1 = open. The iris is a stepper motor, 0xA0060000, without a sensor."""
+        step = max(0, min(28, self.var(self.IRIS) - 100))
+        i = 0 if step < 2 else max(1, step // 2 - 1)
+        return (19 / self.F_NUMBERS[i]) ** 2 * (0.125 if self.var(self.ND) else 1)          # ND: 3 stops, from the camera's manual
+
+    SENSOR_DELAY = 1                                        # frames
+    LEVEL = 10000                                           # what a well exposed scene gives, found by letting the firmware choose
+
+    def sixths(self, light, near):
+        """How far that is from a good exposure, in sixths of a stop; small errors count as none."""
+        n = max(-60, min(24, round(6 * math.log2(max(light, 1e-3) / self.LEVEL))))
+        return n if abs(n) > near else 0
+
+    def shot_off(self):
+        """The same for the photo being taken."""
+        time, gain = self.var(self.SHOT) / 1000, self.var(self.SHOT + 4) / 100
+        return self.sixths(self.SCENE * time * gain * self.aperture(), 1) if time > 0 and gain > 0 else 0
+
+    def sensor_gain(self):
+        """Register 9, 11 bits, as in Sony's sensors; 208 is the least the camera uses, ISO 100."""
+        return 1840 / (2048 - max(208, min(2040, self.sensor_regs.get(9, 208) | self.sensor_regs.get(10, 0) << 8)))
+
     def _metering(self):
         """An evenly lit flat subject at one distance: contrast peaks when the focus motor gets there."""
-        lines, shutter = (self.reg.get(TIMING + 0x20, 0) >> 16 & 0x1FFF) + 1, self.reg.get(TIMING + 0x48, 0)
+        lines, shutter = self.frame_lines, self.reg.get(TIMING + 0x48, 0)
         frames = (shutter >> 16 & 0x7FF) + 1 - (shutter & 0x1FFF) / lines
-        light = min(0xFFFF, self.SCENE * max(0, frames) * self.frame_ticks() / TICKS_MS)
+        self.exposures.append(max(0, frames) * self.frame_ticks() / TICKS_MS)          # a new shutter time counts from the next frame on
+        time = self.exposures.pop(0) if len(self.exposures) > self.SENSOR_DELAY else self.exposures[0]
+        light = self.SCENE * time * self.aperture() * self.sensor_gain()
+        self.metered, light = light, min(0xFFFF, light)
         away = (struct.unpack("<i", self.uc.mem_read(self.FOCUS, 4))[0] - self.FOCUS_AT) / self.SHARP
         for at, v in ((0xC0, 0x100 + 0xF00 / (1 + away * away)), (0xD0, light)):
             dst, n = self.reg.get(STATS + at, 0) * 4 % RAM, (self.reg.get(STATS + at + 4, 0) & 0xFFFF) * 4
             if dst and 0 < n <= 0x4000 and dst + n <= RAM:
                 ctypes.memmove(self.host + dst, struct.pack("<H", int(v)) * (n // 2), n)
+
+    def movie_picture(self, w, h):
+        """A function giving what the lens sees now as Y Cb Y Cr lines."""
+        path, off, n = self.PICTURE, self.sixths(self.metered, 2), self.frames * 4 % (w // 2 - 8)
+        return lambda: image().np.frombuffer(photograph(path, w // 2, h, off) if path else chart(w // 2, h, n, off), "u1").reshape(h, w * 2)
+
+    def movie_thumbnail(self):
+        """The small picture stored in a movie file. The firmware reduces it from a frame of the image processor that is not modelled."""
+        if self.movie and not self.movie.reg(0x2C0) & 8:
+            bar = b"\0\x80" * (160 * 15)
+            return bar + self.movie_picture(160, 90)().tobytes() + bar
 
     def _picture(self):
         """What the lens sees: PICTURE, or colour bars, a grey ramp and a moving marker. It goes into the buffers the image processor was given."""
@@ -1525,7 +1608,7 @@ class LabCamera(Camera):
             return
         if not (0 < h <= 1080 and 0 < pitch <= 8192):
             return
-        frame = photograph(self.PICTURE, pitch // 4, h) if self.PICTURE else chart(pitch // 4, h, self.frames * 4)
+        frame = photograph(self.PICTURE, pitch // 4, h, self.sixths(self.metered, 2)) if self.PICTURE else chart(pitch // 4, h, self.frames * 4, self.sixths(self.metered, 2))
         if self.decoded is not None and self.ms > self.decoded + 300:       # live view again: the photo is no longer read
             self.pictures, self.decoded = {}, None
         dst = self.reg[VIDEO] * 4 % RAM
@@ -1536,7 +1619,7 @@ class LabCamera(Camera):
     def prepare(self):
         """Have the raw frame of the present scene ready before the shutter is pressed."""
         if self.live and self.sensor:
-            WORKERS.submit(image().developed_frame, *scene(self.PICTURE))
+            WORKERS.submit(image().developed_frame, *scene(self.PICTURE), self.shot)
 
     def _scale(self):
         if self.reg.get(ENGINE + 0x10, 0) == 1:             # the image processor stores the sensor's raw frame
@@ -1544,7 +1627,8 @@ class LabCamera(Camera):
             at, h, pitch = self.reg.get(b + 0x80, 0) * 4 % RAM, self.reg.get(b + 0x10, 0) & 0x1FFF, self.reg.get(b + 0x14, 0) * 4
             self.pictures, self.last_band, self.raw_at, self.tile = {}, None, None, None
             if self.sensor and (h, pitch) == (image().RAW_H, RAW_LINE) and at + h * pitch <= RAM:
-                raw = image().sensor_frame(*scene(self.PICTURE))
+                self.taken = self.shot_off()
+                raw = image().sensor_frame(*scene(self.PICTURE), self.taken)
                 ctypes.memmove(self.host + at, raw.ctypes.data, raw.nbytes)
             return
         super()._scale()
@@ -1558,7 +1642,7 @@ class LabCamera(Camera):
         self.raw_column = 1776 * 3 // 2 if self.reg.get(RESIZER + 0x250, 0) > 1 else 0
         self.raw_at, self.raw_first = at - self.raw_column, at
         self.bases, self.last_band = {}, None
-        raw, own = np.frombuffer(self.ram, np.uint8)[self.raw_at:self.raw_at + RAW_LINE * image().RAW_H], scene(self.PICTURE)
+        raw, own = np.frombuffer(self.ram, np.uint8)[self.raw_at:self.raw_at + RAW_LINE * image().RAW_H], (*scene(self.PICTURE), self.taken)
         if np.array_equal(raw[::4093], image().sensor_frame(*own).reshape(-1)[::4093]):
             self.developed = WORKERS.submit(image().developed_frame, *own)
         else:                                               # not from the sensor just now: a RAW file being edited
@@ -1663,22 +1747,40 @@ def scene(path):
 
 
 @functools.lru_cache(4)
-def photograph(path, n, h):
-    """The middle of an image file, filling n pairs of Y Cb Y Cr pixels by h lines."""
+def fitted(path, w, h):
     from PIL import Image, ImageOps
     with Image.open(path) as im:
-        y, cb, cr = ImageOps.fit(ImageOps.exif_transpose(im).convert("RGB"), (n * 2, h), Image.BICUBIC).convert("YCbCr").split()
+        return ImageOps.fit(ImageOps.exif_transpose(im).convert("RGB"), (w, h), Image.BICUBIC)
+
+
+@functools.lru_cache(8)
+def photograph(path, n, h, sixths=0):
+    """The middle of an image file, filling n pairs of Y Cb Y Cr pixels by h lines, that many sixths of a stop too bright."""
+    y, cb, cr = image().brighter(fitted(path, n * 2, h), sixths).convert("YCbCr").split()
     out = bytearray(n * 4 * h)
     out[0::2], out[1::4], out[3::4] = y.tobytes(), cb.tobytes()[0::2], cr.tobytes()[0::2]
     return bytes(out)
 
 
-def chart(n, h, shift):
-    """Colour bars, a grey ramp and a marker: n pairs of Y Cb Y Cr pixels wide."""
-    bars = (b"\xb4\x80\xb4\x80", b"\xa2\x2c\xa2\x8e", b"\x83\x9c\x83\x2c", b"\x70\x48\x70\x3a",
+@functools.lru_cache(8)
+def bars(n, sixths=0):
+    """A line of colour bars and a line of the grey ramp."""
+    colours = (b"\xb4\x80\xb4\x80", b"\xa2\x2c\xa2\x8e", b"\x83\x9c\x83\x2c", b"\x70\x48\x70\x3a",
             b"\x54\xb8\x54\xc6", b"\x41\x64\x41\xd4", b"\x23\xd4\x23\x72")
-    top = b"".join(bars[i * 7 // n] for i in range(n))
+    top = b"".join(colours[i * 7 // n] for i in range(n))
     low = b"".join(bytes((y := 16 + i * 219 // n, 128, y, 128)) for i in range(n))
+    if sixths:
+        from PIL import Image
+        y, cb, cr = (Image.frombytes("L", (n, 2), (top + low)[i::4]) for i in (0, 1, 3))
+        y, cb, cr = image().brighter(Image.merge("YCbCr", (y, cb, cr)).convert("RGB"), sixths).convert("YCbCr").split()
+        both = b"".join(bytes((a, b, a, c)) for a, b, c in zip(y.tobytes(), cb.tobytes(), cr.tobytes()))
+        top, low = both[:n * 4], both[n * 4:]
+    return top, low
+
+
+def chart(n, h, shift, sixths=0):
+    """Colour bars, a grey ramp and a marker: n pairs of Y Cb Y Cr pixels wide."""
+    top, low = bars(n, sixths)
     if shift is None:                                       # without the marker
         return top * (h * 2 // 3) + low * (h - h * 2 // 3)
     x, mark = shift % (n - 8) * 4, b"\xeb\x80\xeb\x80" * 8
@@ -1770,28 +1872,34 @@ def snapshot(m):
         h = min(1080, m.reg.get(IMAGE + 0x10, 0) or 480)    # live view; its height depends on the output in use
     if pitch == 1920 * 2:
         h, size = 1080, (1280, 720)
+    box = 0, 0, *size
+    if m.reg.get(VIDEO + 0xF0, 0) == 0x12027F:              # the camera's own screen: 640 x 480 positions from (18, 8) on
+        (x, w), (y, n) = ((m.reg.get(VIDEO + i, 0) >> 16, m.reg.get(VIDEO + i, 0) & 0xFFFF) for i in (0x30, 0x34))
+        size = 720, 480
+        box = max(0, round((x - 18) * 1.125)), max(0, y - 8), min(720, round((x - 17 + w) * 1.125)), min(480, y - 9 + n)
     src, view, layers = m.reg.get(VIDEO, 0) * 4 % RAM, b"", []
     if getattr(m, "off", None):
-        return size, (0, 0), b"", [], []
+        return size, (0, 0), b"", [], [], box
     if src and 0 < pitch <= 8192:
         view = ctypes.string_at(m.host + src, pitch * h)
     for reg in OVERLAY:
         at = m.reg.get(reg, 0) * 4 % RAM
         if at:
             layers.append(ctypes.string_at(m.host + at, 640 * 480))
-    return size, (pitch // 2, h), view, layers, palette(m)
+    return size, (pitch // 2, h), view, layers, palette(m), box
 
 
 def render(shot):
-    """What the output in use shows, as a picture: the camera's picture with both 640x480 overlays stretched across it.
+    """What the output in use shows, as a picture: the camera's picture in its window, with both 640x480 overlays stretched across everything.
     720x480 for the 3:2 panel; a television's 1920x1080 is reduced to 1280x720."""
     from PIL import Image
-    size, (w, h), raw, layers, colours = shot
+    size, (w, h), raw, layers, colours, box = shot
     view = Image.new("RGB", size)
-    if raw and raw.count(0) != len(raw):                    # memory not written yet would come out green
+    window = box[2] - box[0], box[3] - box[1]
+    if raw and raw.count(0) != len(raw) and min(window) > 0:                  # memory not written yet would come out green
         planes = [Image.frombytes("L", wh, data) for wh, data in
                   (((w, h), raw[0::2]), ((w // 2, h), raw[1::4]), ((w // 2, h), raw[3::4]))]
-        view = Image.merge("YCbCr", [p.resize(size) for p in planes]).convert("RGB")
+        view.paste(Image.merge("YCbCr", [p.resize(window) for p in planes]).convert("RGB"), box[:2])
     flat, alpha = [c for q in colours for c in q[:3]], [q[3] for q in colours]
     for data in layers:
         layer = Image.frombytes("P", (640, 480), data)
