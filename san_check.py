@@ -54,6 +54,9 @@ EXACT = {
     "sp600-start": ("SP-600UZ", 5000, []),
     "sp600-menu": ("SP-600UZ", 10000, [(3500, "press", "menu"), (4200, "press", "up"), (4900, "press", "ok"), (7000, "press", "down"),
                                        (7700, "press", "ok"), (8500, "press", "menu")]),
+    "mju7000-start": ("mju 7000", 3500, []),
+    "mju7000-menu": ("mju 7000", 11000, [(3000, "press", "menu"), (4500, "press", "right"), (5200, "press", "ok"), (6200, "press", "menu"),
+                                         (7200, "press", "left"), (7900, "press", "ok"), (8700, "press", "play"), (9800, "press", "menu")]),
     "xz10-start": ("XZ-10", 7000, []),
     "xz10-menu": ("XZ-10", 14000, [(6500, "press", "menu"), (8500, "press", "down"), (9500, "press", "ok"), (10500, "press", "menu"), (12000, "press", "menu")]),
 }

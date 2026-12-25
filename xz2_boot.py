@@ -150,6 +150,11 @@ def to_ycbycr(jpeg, w, h):
     return bytes(out)
 
 
+@functools.lru_cache(4)
+def wide_photograph(path, off):
+    return resize_ycbycr(photograph(path, 320, 480, off), (640, 480), (720, 480))
+
+
 WORKERS = concurrent.futures.ThreadPoolExecutor(2)
 
 
@@ -329,6 +334,28 @@ class Unplaced(KeyError):
     pass
 
 
+class OlderStabiliser:
+    """Stand-in for the program of the older cameras' second core. It takes messages at 0xA0000004 (a type, data, the sum of both)
+    when the main program writes +0, and answers at +0x104; low bits of +0x100: 7 idle, 0 answer ready. Here it agrees to everything."""
+    SUM_AT = {0x81: 3, 0x83: 5, 0x86: 2, 0x8E: 3}           # where the sum is in the answers that carry data
+
+    def __init__(self, m):
+        self.m, self.log = m, []
+        m.fixed[0xA0000200] = 1                             # something new
+        m.reg[0xA0000100] = 0x80000007
+
+    def write(self, v):
+        if v & 7 == 7:                                      # the answer has been read
+            self.m.reg[0xA0000100] = 0x80000007
+        elif v >> 31 and not v & 0xFF0001:
+            kind = self.m.reg.get(0xA0000004, 0) & 0xFF
+            self.log.append((self.m.ms, kind))
+            answer = bytearray(8)
+            answer[0] = answer[self.SUM_AT.get(kind, 1)] = kind
+            self.m.reg[0xA0000104], self.m.reg[0xA0000108] = struct.unpack("<2I", answer)
+            self.m.reg[0xA0000100] = 0x80000000
+
+
 class Helper:
     """The small second processor of the older cameras: keys, clock and battery, over a serial line. A message is a byte with its
     type and number, data, and 0xA5 at the end. Each side sends back what it just got, and the helper asks for every next byte
@@ -337,7 +364,8 @@ class Helper:
 
     def __init__(self, m):
         self.m, self.got, self.out, self.last, self.sending, self.waiting = m, [], 0, 0, [], []
-        self.log = []
+        self.log, self.waits, self.start_as = [], False, m.model["helper"]
+        self.news, self.registers = [], {}                  # events the camera has not asked for yet
         self.asked = collections.Counter()
 
     def next(self):
@@ -350,7 +378,9 @@ class Helper:
         self.start()
 
     def start(self):
-        if self.waiting and not self.sending and not self.got:
+        if self.m.pending >> HELPER_IRQ & 1:                # the camera has not even noticed the end of its own message
+            self.m.jobs.append((self.m.ms + 1, self.start))
+        elif self.waiting and not self.sending and not self.got:
             self.sending = self.waiting.pop(0)
             self.out = self.sending.pop(0)
             self.next()
@@ -369,8 +399,41 @@ class Helper:
                 self.log.append((self.m.ms, bytes(got).hex()))
                 self.m.jobs.append((self.m.ms + 1, lambda: self.answer(got[0], got[1:])))
 
+    def tell(self, head, *data):
+        """An event: something was pressed, turned, opened or plugged. It waits until the camera asks for the next one."""
+        self.news.append((head, data))
+        if self.waits:
+            self.waits = False
+            self.send(*self.news.pop(0))
+
     def answer(self, head, data):
-        self.send(0xF0 | head & 15)
+        kind, n = head >> 4, head & 15
+        if head == 0x74 and self.start_as is not None:      # what switched the camera on, told once
+            self.send(0x10 | self.start_as)
+            self.start_as = None
+        elif head == 0x70:                                  # everything is done: cut the power
+            self.m.off = self.m.off or self.m.ms
+        elif head == 0x74:                                  # tell me when something happens
+            self.waits = not self.news
+            if self.news:
+                self.send(*self.news.pop(0))
+        elif head in (0x31, 0x35):                          # is a key waiting? 1 takes it, 5 leaves it
+            key = next((e for e in self.news if e[0] == 0xD8), None)
+            if key and n == 1:
+                self.news.remove(key)
+            self.send(0xF0 | n, key[1] if key else ())
+        elif kind == 3 and n in (0, 15):                    # the time, in seconds since 1970
+            self.send(0xF0 | n, int(self.m.clock + self.m.ms / 1000).to_bytes(4, "little"))
+        elif kind == 0xB:
+            self.m.clock = int.from_bytes(bytes(data[:4]), "little") - self.m.ms / 1000
+            self.send(0xF0 | n)
+        elif kind == 0xA and n in (6, 7) and len(data) > 3: # its own registers: change bits (and with one byte, or with another), read
+            at = data[0] | data[1] << 8
+            if n == 6:
+                self.registers[at] = self.registers.get(at, 0) & data[2] | data[3]
+            self.send(0xF0, (data[0], data[1], self.registers.get(at, 0), 0))
+        else:                                               # also 33, what is held down now: 0x2000 shutter half-way, 0x1000 all the
+            self.send(0xF0 | n)                             # way, 0x4000 and 0x8000 zoom. Not told: autofocus would never end yet
 
 
 class XZ2:
@@ -393,6 +456,7 @@ class XZ2:
         for base, size in IO + tuple((a, RAM) for a in (0x10000000, 0x20000000, 0x30000000) if a not in model["windows"]):
             uc.mmio_map(base, size, self._read, base, self._write, base)
         self.period, self.next, self.blocks = period, period, 0
+        self.jpeg_irq = model.get("jpeg interrupt", JPEG_IRQ)
         self.reg, self.first, self.repeat, self.guessed = {}, {}, {}, collections.Counter()
         self.movie = None                                   # the H.264 encoder
         self.helper = Helper(self) if model["helper"] else None        # older cameras: second processor for keys and clock
@@ -433,6 +497,7 @@ class XZ2:
             0xF01005A0: lambda: self.line() << 16 | (self.ms * 60 // 1000 & 1) << 28,       # a movie picture lasts two refreshes
             STATS + 0xF4: lambda: self.reg.get(STATS + 0xC0, 0), STATS + 0xFC: lambda: self.reg.get(STATS + 0xD0, 0)})
         self.fixed.update(model["ready"])
+        self.older_stabiliser = OlderStabiliser(self) if model.get("older stabiliser") else None
         self.exposed, self.pictures, self.decoded, self.developed = 0, {}, None, None
         self.working = []                                   # (picture work in the background, what to do when it is done)
         self.done, self.jobs = {ENGINE: 0, RESIZER: 0}, []  # finished channels; (ms, block) still running
@@ -682,6 +747,8 @@ class XZ2:
                 self.t0[n], self.laps[n] = self.now(), 0
             elif field == 0 and not v & 2:
                 self.laps[n] = self.timer(n)[1]
+        elif a == 0xA0000000 and self.older_stabiliser:
+            self.older_stabiliser.write(v)
         elif a == HELPER and self.helper:                   # 7 receive, 0xC send what is in +4, 4 rest
             if v == 0xC:
                 self.helper.byte(self.reg.get(HELPER + 4, 0) & 0xFF)
@@ -705,6 +772,12 @@ class XZ2:
             for i, shift in enumerate(PALETTE_OF):
                 if self.reg.get(DISPLAY + 8, 0) >> shift & 0xF or self.model["older display"]:
                     struct.pack_into("<I", self.colours[i], a & 0x3FC, v)
+        elif a in (ENGINE + 0xE0, RESIZER + 0xE0) and self.model.get("older images"):
+            v &= self.reg.get(a, 0)
+        elif self.model.get("older images") and (v & 0xFFFF and a in (RESIZER + 0xD0, RESIZER + 0xD4, RESIZER + 0xD8)
+                                                 or a == ENGINE + 0x60 and v
+                                                 or a == JPEG + 0x10 and v and self.reg.get(JPEG + 0x14)):
+            self.jobs.append((self.ms + 1, self.older_scale))       # started, or the decoder told to do the next lines
         elif a == ENGINE + 0x18:                    # writing 0 to a bit clears it
             self.done[ENGINE] &= v
         elif a == RESIZER + 0x28:
@@ -866,6 +939,22 @@ class XZ2:
                 return True
         return False
 
+    def older_scale(self):
+        """The same in the older layout: +0xD0.. start the channels, each with its addresses at 0x200 of the resizer and 0x100 of
+        the image processor, and the done bits are read at +0xE0."""
+        for a, bits in ((RESIZER, 0x333), (ENGINE, 0x11333)):
+            self.reg[a + 0xE0] = self.reg.get(a + 0xE0, 0) | bits
+        for k in range(3):
+            pic = self.reg.get(RESIZER + 0xD0 + 4 * k, 0) & 0xFFFF and self.near(self.reg.get(RESIZER + 0x200 * k + 8, 0) * 4 % RAM)
+            for n in range(8) if pic else ():
+                if self.reg.get(ENGINE + 0xD0 + n // 2 * 4, 0) >> n % 2 * 16 & 0xFFFF:
+                    b = ENGINE + 0x100 * n
+                    dst, h, pitch = self.reg.get(b + 0x78, 0) * 4 % RAM, self.reg.get(b + 0x6C, 0), self.reg.get(b + 0x74, 0) * 4
+                    if dst and h and pitch and dst + h * pitch <= RAM and dst not in pic["to"]:
+                        pic["to"].append(dst)
+                        self.picture(dst, (pitch // 2, h), resize_ycbycr(pic["pixels"], pic["size"], (pitch // 2, h)))
+                        ctypes.memmove(self.host + dst, self.pictures[dst]["pixels"], h * pitch)
+
     def near(self, src):
         """The known picture at an address; filters start reading a few lines early."""
         at = min(self.pictures, key=lambda at: abs(src - at), default=None)
@@ -915,13 +1004,13 @@ class XZ2:
             for i, shift in enumerate((16, 8, 0)):
                 self.reg[CODEC + 0x2C + 4 * i] = len(data) >> shift & 0xFF
             self.reg[JPEG + 0xA0], self.reg[JPEG + 0xB0] = 1, 0
-            self.pending |= 1 << JPEG_IRQ
+            self.pending |= 1 << self.jpeg_irq
 
         raw = self.lines(src, w * 2, h, pitch * 4)
         if (w, h) == (160, 120):
             raw = self.movie_thumbnail() or raw
         self.reg[JPEG + 0xA0], self.reg[JPEG + 0xB0] = 0, 1  # busy
-        self.pending &= ~(1 << JPEG_IRQ)
+        self.pending &= ~(1 << self.jpeg_irq)
         if h > 8:
             self.background(work, then)
         else:
@@ -951,15 +1040,16 @@ class XZ2:
                 self.picture(dst, (w, h), line)
                 self.decoded = self.ms
                 # If the resizer is set to read there, only a few lines are in memory at a time, in a ring; the rest would overwrite other things
-                if self.reg.get(RESIZER + 0x540, 0) != self.reg.get(JPEG, 0) and dst + h * pitch * 4 <= RAM:
+                ring = self.reg.get(RESIZER + 0x540, 0) == self.reg.get(JPEG, 0) or self.model.get("older images") and self.reg.get(JPEG + 0x14)
+                if not ring and dst + h * pitch * 4 <= RAM:
                     for y in range(h):
                         ctypes.memmove(self.host + dst + y * pitch * 4, line[y * w * 2:(y + 1) * w * 2], w * 2)
                 note["ok"] = True
             self.reg[JPEG + 0xB0] = 0
-            self.pending |= 1 << JPEG_IRQ
+            self.pending |= 1 << self.jpeg_irq
 
         self.reg[JPEG + 0xB0] = 1
-        self.pending &= ~(1 << JPEG_IRQ)
+        self.pending &= ~(1 << self.jpeg_irq)
         self.background(work, then)
 
     def every_ms(self):
@@ -1123,6 +1213,8 @@ def blank_flash(model, records):
     parts[0x68][0x1F800:0x1F808] = struct.pack("<4sI", b"NAND", 1)
     for p in model.get("zeros", ()):                        # not erased but zero, or it waits for its maker's computer
         parts[p][:] = bytes(len(parts[p]))
+    for part, at, data in model.get("made", ()):
+        parts[part][at:at + len(data)] = data
     return parts
 
 
@@ -1136,7 +1228,7 @@ class Camera(XZ2):
         if parts is None:
             parts = blank_flash(self.model, (nd1, nd2))
         self.parts, self.flash_log, self.start_mode = parts, [], start_mode
-        self.READ, self.WRITE, self.SIZE, self.IOCTL = (self.places["flash " + n] for n in ("read", "write", "size", "query"))
+        self.READ, self.WRITE, self.SIZE, self.IOCTL = (self.places.get("flash " + n) for n in ("read", "write", "size", "query"))
         for part, count, at in self.model["preloaded"]:
             self.uc.mem_write(at, bytes(parts[part][:count * 512]))
         for name in ("read", "write", "size", "query", *map(str, range(1, 9))):      # open, close, sync...
@@ -1181,12 +1273,14 @@ class Camera(XZ2):
 
 
 class Store:
-    """A block device at the firmware's lowest read/write calls: r0 sector, r1 count, r2 buffer. 1 = success."""
+    """A block device at the firmware's lowest read/write calls: r0 sector, r1 count, r2 buffer. 1 = success.
+    With "device first": r0 device, r1 sector, r2 buffer, r3 count, and the size comes with the disk's imagined shape."""
     def __init__(self, m, name, data, sectors):
         self.m, self.name, self.data, self.sectors, self.log = m, name, data, sectors, []
+        self.first = m.model.get("device first", False)
 
     def _span(self):
-        lo, n = self.m.r(0), self.m.r(1)
+        lo, n = (self.m.r(1), self.m.r(3)) if self.first else (self.m.r(0), self.m.r(1))
         self.log.append((self.m.ms, lo, n))
         return slice(lo * 512, (lo + n) * 512) if lo + n <= self.sectors else None
 
@@ -1206,15 +1300,22 @@ class Store:
         """One sector's worth of data, repeated."""
         span = self._span()
         if span:
-            self.data[span] = bytes(self.m.uc.mem_read(self.m.r(2), 512)) * self.m.r(1)
+            self.data[span] = bytes(self.m.uc.mem_read(self.m.r(2), 512)) * ((span.stop - span.start) // 512)
         return 1 if span else -10
 
+    def shape(self):
+        """Cylinders, heads, sectors, all sectors, bytes in one."""
+        return struct.pack("<6I", self.sectors // (16 * 63), 16, 63, self.sectors, 512, 0)
+
     def size(self):
-        self.m.uc.mem_write(self.m.r(0), struct.pack("<I", self.sectors))
+        self.m.uc.mem_write(self.m.r(int(self.first)), self.shape() if self.first else struct.pack("<I", self.sectors))
         return 1
 
     def query(self):
-        op, at = self.m.r(0), self.m.r(1)
+        op, at = (self.m.r(1), self.m.r(2)) if self.first else (self.m.r(0), self.m.r(1))
+        if self.first and op == 0:
+            self.m.uc.mem_write(at, self.shape())
+            return 1
         value = {0x100: bytes(8), 0x101: struct.pack("<I", 0x100), 0x103: b"\x00XZXZ2LAB" + bytes(7),
                  0x10F: struct.pack("<I", 8192)}.get(op, bytes(4))      # identity, plain SD type, erase unit
         self.m.uc.mem_write(at, value)
@@ -1630,6 +1731,9 @@ class LabCamera(Camera):
         self.shift = ShiftMotors(self, self.model["shift motors"]) if "shift motors" in self.model else None
         if self.shift:
             self.fixed[self.model["shift sensors"]] = self.shift.light
+        if self.model.get("older images"):                  # counters of the sensor's and the display's line
+            both = lambda: self.line() | self.line() << 16
+            self.fixed.update({0xF010058C: self.sensor_position, 0xF0100584: both, 0xF0100588: both})
         self.mode(2)                                        # dial at P
         part, sectors = self.model["internal"]
         self.internal = Store(self, "internal memory", self.parts[part], sectors)
@@ -1643,6 +1747,8 @@ class LabCamera(Camera):
             self.card_log = slot.log
             for name in ("1", "read", "write", "fill", "2", "size", "3", "query"):
                 self._replace(self.places["card " + name], "card", getattr(slot, name, None) or (lambda: 1))
+        for what, there in (("card present", card is not None), ("card speed", 3), ("xD card present", 0)):         # "device first" only
+            self._replace(self.places.get(what), "card", lambda there=there: int(there))
 
     def _replace(self, at, name, fn):
         if at is None:
@@ -1665,7 +1771,13 @@ class LabCamera(Camera):
         if name not in self.model["controls"]:
             return                                          # this camera has no such control, or it is not known yet
         where, bit = self.model["controls"][name]
-        if where < 16:
+        if where == san_models.KEY:                         # a camera with a helper: messages; released is 0x40 less
+            self.helper.tell(0xD8, bit if on else bit - 0x40)
+        elif where == san_models.NEWS:
+            head = bit[not on]
+            if head:
+                self.helper.tell(0x1A if name in ("play", "half") and self.var("screen") == 1 else head)       # back to recording
+        elif where < 16:
             self.pins[where] = self.pins[where] & ~(1 << bit) if on else self.pins[where] | 1 << bit
         else:
             v = self.reg.get(where, 0xFFFFFFFF)
@@ -1790,6 +1902,9 @@ class LabCamera(Camera):
             if self.movie:
                 self.movie.frame()
             self.pending |= sum(1 << n for n in self.model["frame interrupts"])                 # frame start; time to send the sensor its new gain
+            if self.model.get("older images") and any(self.reg.get(ENGINE + a, 0) for a in (0, 0xD0, 0xD4, 0x108, 0x208, 0x308, 0x408, 0x508)):
+                self.reg[ENGINE + 0xE0] = 0x11333               # what was armed is not known in detail: all channels have a new picture
+                self.pending |= 1 << ENGINE_IRQ
         if self.frame_ms in (2, 3) and self.engine_on():                # live view: once per frame
             self.finish((ENGINE, RESIZER)[self.frame_ms - 2])
 
@@ -1939,6 +2054,13 @@ class LabCamera(Camera):
 
     def _picture(self):
         """What the lens sees: PICTURE, or colour bars, a grey ramp and a moving marker. It goes into the buffers the image processor was given."""
+        if self.model.get("older images"):
+            dst, pitch, reg = self.reg.get(DISPLAY + 0x20, 0), self.reg.get(ENGINE + 0x74, 0) * 4, self.reg.get
+            if reg(ENGINE + 0xD0, 0) & 0x8000 and dst and dst in (reg(ENGINE + 0x78), reg(ENGINE + 0x7C)) and pitch == reg(DISPLAY + 0x30, 0) * 4 == 1440:
+                off = self.sixths(self.metered, 2)          # for a 4:3 screen, stretched to the 720 columns it is fed with
+                frame = wide_photograph(self.PICTURE, off) if self.PICTURE else chart(360, 480, self.frames * 4, off)
+                ctypes.memmove(self.host + dst * 4 % RAM, frame, len(frame))
+            return
         h, pitch = self.reg.get(IMAGE + 0x10, 0), self.reg.get(IMAGE + 0x14, 0) * 4
         bufs = [self.reg.get(IMAGE + 0x80 + 4 * i, 0) for i in range(4)]
         if not self.engine_on() or self.reg.get(VIDEO, 0) not in bufs:      # processor off, or not on display
@@ -2212,8 +2334,24 @@ def older_palette(m, overlay):
     return out
 
 
+def small_palette(m):
+    """The 16 colours of an overlay with 4 bits per pixel, straight from the display's registers; number 0 is transparent."""
+    raw = b"".join(struct.pack("<I", m.reg.get(DISPLAY + 0x200 + i, 0)) for i in range(0, 0x30, 4))
+    signed = lambda v: v - 256 if v > 127 else v
+    out = []
+    for i in range(16):
+        y, cb, cr = raw[i], signed(raw[16 + i]), signed(raw[32 + i])
+        rgb = y + 1.402 * cr, y - 0.344 * cb - 0.714 * cr, y + 1.772 * cb
+        out.append(tuple(min(255, max(0, round(c))) for c in rgb) + (255 if i else 0,))
+    return out + [(0, 0, 0, 0)] * 240
+
+
+NIBBLES = [bytes((i & 15, i >> 4)) for i in range(256)]
+
+
 def older_snapshot(m):
-    """The same for the display of the older cameras: picture at +0x20, overlays of 240 lines at +0xA0 and +0xD0."""
+    """The same for the display of the older cameras: picture at +0x20, overlays of 240 lines at +0xA0 and +0xD0, with 8 bits per
+    pixel or, in cameras before the SP-600UZ, 4."""
     reg, size = lambda a: m.reg.get(DISPLAY + a, 0), m.model["panel"]
     box = 0, 0, *size
     if getattr(m, "off", None):
@@ -2223,10 +2361,13 @@ def older_snapshot(m):
     if src and 640 <= pitch <= 8192:
         view = m.lines(src, wide * 2, 480, pitch)
     for n, at in ((1, 0xD0), (0, 0xA0)):                    # the bottom one first
+        start = reg(at) * 4 % RAM
         if reg(at) and 80 <= reg(at + 0x10) <= 512:
             w = min(360, reg(at + 0x10) * 4)                # half the 720 columns of the picture; lines are 368 long in memory
-            layers.append((n, (w, 240, m.lines(reg(at) * 4 % RAM, w, 240, reg(at + 0x10) * 4))))
-    return size, (wide, 480), view, [d for _, d in layers], [palette(m, n) for n, _ in layers], box
+            layers.append((palette(m, n), (w, 240, m.lines(start, w, 240, reg(at + 0x10) * 4))))
+        elif reg(at) and 40 <= reg(at + 0x10) < 80:         # two pixels in a byte, the left one in the low half
+            layers.append((small_palette(m), (368, 240, b"".join(NIBBLES[b] for b in m.lines(start, 184, 240, reg(at + 0x10) * 4)))))
+    return size, (wide, 480), view, [d for _, d in layers], [c for c, _ in layers], box
 
 
 def snapshot(m):

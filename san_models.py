@@ -28,10 +28,19 @@ the tool, or it was unsure.
   labels   other names for controls, where the camera's are different
   set-up   what a new owner does, one text per switching on: keys, ":" ms to wait after it (550), and waiting times
   ready    registers that must read as something for the start to go on
+
+Cameras of 2009 and before have some of these as well:
+  helper   what their second processor, which has the keys, clock and battery, says switched the camera on; see class Helper
+  vectors  a table in RAM through which exceptions go
+  device first     True: the lowest storage calls take (device, sector, buffer, count), and there are calls that ask for a card
+  older images     True: the image processor and resizer are laid out differently, see older_scale()
+  older stabiliser True: the image stabiliser is reached through a mailbox, see class OlderStabiliser
+  jpeg interrupt   its number, where it is not 30
+  made     (partition, first byte, contents) in flash that come from neither the update file nor the camera, but from its maker
 """
 
 BUTTONS, SWITCHES = 0x80000310, 0x80000314                 # after "moved"; pressed = 0
-
+KEY, NEWS = "key", "news"                                  # for the helper: a key's code, or messages for pressed and released
 
 
 def camera(base, own):
@@ -207,5 +216,39 @@ SP600UZ = camera(XZ2, {
     },
 })
 
-MODELS = XZ2, XZ10, SZ12, SP600UZ
+# 2009, the oldest so far. A second processor has the keys, clock and battery and sends messages about them. Its lens start is
+# skipped, and its stabiliser only declared fine. The numbers of the messages are in the main task's tables, 0x40253EB0 on.
+MJU7000 = camera(XZ2, {
+    "name": "mju 7000", "update": "SAN_E_392_1100", "chip": "EV5",
+    "sha256": "37b5d1ef1f325dd1caacd8667b6cec5f1d55d8906b1138775f0fe427b15cf155",
+    "start": 0x40000000, "vectors": 0x43FFFFE4, "helper": 0xA, "records": ("NDATA", "NDAT2"), "flash": "devices", "device first": True,
+    "resources": ((0x69, 0x4000), (0x69, 0xDC00)), "internal": (0x32, 0x20000),
+    "preloaded": ((0x68, 0x80, 0x43FF0000), (0x67, 0x100, 0x43FD0000)),
+    "windows": (0x40000000, 0x60000000), "panel": (640, 480), "touch": False,
+    "lines": True, "older i2c": True, "older display": True, "older images": True, "older stabiliser": True, "jpeg interrupt": 32,
+    "moved": {0xF0084: 0xE1E01},
+    "clock": {"chip": 0, "since": 1970, "registers": (), "set": (0x45, 1), "kept": (0x45, 0), "valid": {0x45: 1}},      # the helper's
+    "zoom": {"stops": (390, 1800), "vane": (947, 1053), "parked": 1790, "speed": 6.0}, "frame interrupts": (20, 21, 23, 64),
+    "ready": {0xF0115B10: 0, 0xE1A10024: 0x10000},
+    # which languages it has and in what order (0x14: 2, English first), and which font is in the resource records
+    "zeros": (0x67,), "made": ((0x67, 0x14, b"\2"), (0x69, 0x16600 * 512, b"MODEL_CODE=SG357  FONT_VERSION=Version 1.000  LANG=ENG\r\n".ljust(512, b"\0"))),
+    "set-up": ("5500 menu:2500 right:900 ok:1500 down:900 ok:2000 up:900 ok:2500 menu:1800",),
+    "modes": (), "has": (), "labels": {"info": "DISP"},
+    "places": {
+        "create task": 0x40000BA4, "start task": 0x40000E58, "idle loop": 0x40005500,
+        "card present": 0x4004E1EC, "card 1": 0x4004DF64, "card 2": 0x4004DFC0, "card read": 0x4004E00C, "card write": 0x4004E040,
+        "card fill": 0x4004E080, "card speed": 0x4004E0C0, "card query": 0x4004E148, "card 3": 0x4004E17C, "xD card present": 0x4004DF34,
+        "internal 1": 0x4004E284, "internal 2": 0x4004E2BC, "internal read": 0x4004E2F8, "internal write": 0x4004E330,
+        "internal size": 0x4004E368, "flash read": 0x4004E3F0, "flash write": 0x4004E4AC,
+        "lens start": 0x4013BF8C, "lens start 2": 0x4013BF4C, "lens park": 0x4017C358, "lens park 2": 0x4017C57C,
+        "screen": 0x43F836CC,                           # 11 = recording, 1 = playback
+    },
+    "controls": {
+        "up": (KEY, 0x45), "down": (KEY, 0x46), "left": (KEY, 0x47), "right": (KEY, 0x48), "ok": (KEY, 0x49), "menu": (KEY, 0x4A),
+        "half": (NEWS, (0x10, None)), "shutter": (NEWS, (None, None)), "tele": (NEWS, (0x71, 0x75)), "wide": (NEWS, (0x72, 0x76)),
+        "play": (NEWS, (0x19, None)), "power": (NEWS, (0x14, None)), "info": (KEY, 0x53),
+    },
+})
+
+MODELS = XZ2, XZ10, SZ12, SP600UZ, MJU7000
 BY_PROGRAM = {m["sha256"]: m for m in MODELS}

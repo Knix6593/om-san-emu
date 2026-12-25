@@ -31,7 +31,7 @@ import san_models
 import xz2_boot as x
 import xz2_sound
 
-VERSION = "0.9"
+VERSION = "0.10"
 SOURCE = "https://github.com/Knix6593/om-san-emu"
 HERE = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))        # inside the .exe, or this folder
 HOME = os.path.join(os.path.expanduser("~"), ".om-san-emu")

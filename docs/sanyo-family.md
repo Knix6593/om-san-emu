@@ -108,13 +108,52 @@ destination), only a few lines are kept in the chip and nothing is written to me
 `san_controls.py` names the controls once for all cameras (`ok`, `menu`, `tele`, `movie` ...), with their label and key. The table of a
 camera says where each one is wired; a camera without a control has no entry, and the window leaves it out.
 
+## mju 7000: what differs from the SP-600UZ
+
+| Subject | mju 7000 |
+|---|---|
+| Exceptions | through a table of pointers at the top of memory, 0x43FFFFE4. The mju 1060 has it there too, the FE-370 and SP-550UZ at 0x41FFFFE4 |
+| Keys, clock, battery, power | in a second small processor, see below. No button matrix, no clock on I2C |
+| Lowest storage calls | (device, sector, buffer, count), with extra ones that ask whether there is an SD or xD card |
+| Overlay | 4 bits per pixel, left pixel in the low half, 368 x 240; its 16 colours are straight in the display's registers 0x200 to 0x22F |
+| Image processor, resizer | the same two blocks laid out differently: start fields at +0xD0, +0xD4 (+0xD8), done bits at +0xE0, where writing 0 clears; channels every 0x100 and 0x200 |
+| JPEG decoder | same, but its interrupt is 32, not 30. Menus are JPEG pictures; their background is decoded a few lines at a time |
+| Image stabiliser | a mailbox at 0xA0000000 instead of shared memory |
+| Fonts | the language must match a text label in flash sector 0x16600 (`LANG=`), or every text reads "NO FONT". Emulator and set-up take care of it |
+
+### The helper processor
+
+It is on a serial line at 0xF008C000 and asks for every byte with interrupt 0. A message is one byte with type and number, its data, 0 and
+0xA5; both sides send back what they got. The camera asks, the helper answers with type F. `Helper` in `xz2_boot.py` plays its part.
+
+| Camera asks | Meaning |
+|---|---|
+| 74 | what happened next? The first answer after power-on is what switched the camera on. Without news there is no answer |
+| 70 | all done, switch me off |
+| 35, 31 | is a key waiting? 35 leaves it, 31 takes it |
+| 30, 3F; Bx | the time in seconds since 1970; set it |
+| 33 | what is held down: 0x2000 shutter half-way, 0x1000 all the way, 0x4000 and 0x8000 zoom |
+| 40 | battery level, in the answer's number: 0 is full |
+| A6, A7 | change or read one of the helper's own registers; the answer's number is an error code |
+| 5x, Cx to Fx, 8x | registers of other chips and the lamps; answered with zeros |
+
+| News | Meaning |
+|---|---|
+| 1A, 19, 14, 17 | to recording, to playback, power off, show the clock |
+| 10 | shutter half-way |
+| 71 and 72, 75 and 76 | zoom T and W pressed, released |
+| D8 with 45 to 4A, 53 | up, down, left, right, OK, MENU, DISP; 0x40 less when released |
+| EC | card cover open |
+
+**Works:** start, choice of language, menus in recording and playback, flash, macro, self-timer and exposure settings, live view with exposure, clock,
+settings kept in flash, power off and on.
+**Does not work:** taking a photo. If the emulator reports the shutter as held, autofocus starts and never ends, so it does not and the button has no
+effect. The zoom bar appears but nothing moves. In the exposure screen the four small pictures show the menu's background. Sound, movies, USB and video out are untested.
+**Skipped:** lens start-up and parking, the stabiliser.
+
 ## Next in the chain
 
-First trials only, with tables that are not in the program yet. The mju 7000, mju 1060, FE-370 and SP-550UZ start their tasks with the SP-600UZ's older blocks,
-but show nothing so far.
+First trials only, with tables that are not in the program yet. The mju 1060, FE-370 and SP-550UZ start their tasks with the older blocks and
+have the same kind of helper, but show nothing so far.
 
-- Interrupts enter through a table of pointers at the top of memory: 0x43FFFFE4 (mju 7000, mju 1060) or 0x41FFFFE4 (FE-370, SP-550UZ).
-- A second small processor has the keys, clock and battery. It is on a serial line at 0xF008C000 and asks for every byte with interrupt 0.
-  A message is one byte with type and number, its data, 0 and 0xA5; both sides send back what they got. `Helper` in `xz2_boot.py` speaks this,
-  but does not know most of the answers yet.
 - The SP-310 and C-5060WZ are linked at 0x10000.

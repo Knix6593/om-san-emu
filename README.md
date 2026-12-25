@@ -8,7 +8,7 @@ PC, from reset, with the hardware around it modelled in Python.
 > related to flatpanda's om-emu. Nothing here writes to a camera. A good run in the emulator says **nothing** about
 > whether a modified file is safe to flash.
 
-> **Only the XZ-2 has most of its functions correctly emulated.** The other cameras (XZ-10, SZ-12, SP-600UZ) are work in
+> **Only the XZ-2 has most of its functions correctly emulated.** The other cameras (XZ-10, SZ-12, SP-600UZ, mju 7000) are work in
 > progress: they start and their menus work, but they cannot take photos yet. See [the table below](#the-cameras).
 
 ![The camera window](images/gui.png)
@@ -24,6 +24,7 @@ numbers come from the firmware.*
 | XZ-10 | `SAN_E_546`, 1.1 | *Work in progress.* Start, setup, menus and live view work. No photos or movies |
 | SZ-12 | `SAN_E_541`, 1.1 | *Work in progress.* Start, setup, menus and live view work, but the picture is too bright. The camera gets stuck after the shutter button; no zoom |
 | SP-600UZ | `SAN_E_432`, 1.1 | *Work in progress.* Start, setup and menus work. Live view stays black. The camera gets stuck after the shutter button; no zoom |
+| mju 7000 | `SAN_E_392`, 1.1 | *Work in progress.* Start, setup, menus, live view and power off work. The shutter button does nothing yet; no zoom |
 
 ## What works on the XZ-2
 
@@ -146,12 +147,13 @@ All of them open in the window like the XZ-2, and use the same names for `--pres
 py xz2_boot.py SAN_E_541_1100_0000_0000.bin --live --camera-ms 9000 --press menu@6000 --out sz12
 ```
 
-The XZ-10 has a newer chip, the SZ-12 the same generation as the XZ-2, and the SP-600UZ an older one. On the SZ-12 and SP-600UZ the
-lens is not modelled: its start-up is skipped. The [notes on the family](docs/sanyo-family.md) say what differs.
+The XZ-10 has a newer chip, the SZ-12 the same generation as the XZ-2, the SP-600UZ an older one, and the
+mju 7000 (2009, sold in America as Stylus 7000) one older still. On these last three the lens is not modelled: its start-up is skipped. The [notes on the family](docs/sanyo-family.md) say what differs.
 
 ![The XZ-10's live view and menu](images/xz10.png)
 ![The SZ-12's live view and menu](images/sz12.png)
 ![The SP-600UZ's shooting screen, without a picture, and menu](images/sp600uz.png)
+![The mju 7000's live view and menu](images/mju7000.png)
 
 ## Other Sanyo-built cameras
 
@@ -168,15 +170,15 @@ py san_port.py XZ2.bin OTHER.bin          where everything the emulator needs is
 `san_check.py` runs every camera through start and menus, and the XZ-2 also through photo, movie, touch and mode changes. These runs are identical every
 time, so screens, files, flash writes and register use are compared with `golden.json`. Then it checks in real time that photos show
 their scene, movies decode completely and play at the right pace, and the camera keeps up. After every run it looks for signs of
-trouble, such as interrupts nobody answers. It takes about 40 minutes for all four, half of it for the XZ-10's first-time setup; give it the files you have.
+trouble, such as interrupts nobody answers. It takes about 45 minutes for all five, half of it for the XZ-10's first-time setup; give it the files you have.
 
 ```
-py san_check.py SAN_E_531_1300_0000_0000.bin SAN_E_546_1101_0000_0000.bin SAN_E_541_1100_0000_0000.bin SAN_E_432_1101_0000_0000.bin
+py san_check.py SAN_E_531_1300_0000_0000.bin SAN_E_546_1101_0000_0000.bin SAN_E_541_1100_0000_0000.bin SAN_E_432_1101_0000_0000.bin SAN_E_392_1100_0000_0000.bin
 ```
 
 ## Documentation
 
-- [The Sanyo family](docs/sanyo-family.md): other models, shared code, what differs on the XZ-10, SZ-12 and SP-600UZ
+- [The Sanyo family](docs/sanyo-family.md): other models, shared code, what differs on the XZ-10, SZ-12, SP-600UZ and mju 7000
 - [Architecture map](docs/xz2-architecture.md): registers, interrupts and firmware functions, by subsystem
 - [Boot, flash and kernel](docs/xz2-boot-flash-kernel.md): memory map, flash layout, RTOS, display
 - [Firmware container](docs/xz2-firmware-container.md): how the update file is scrambled and split, and the Sanyo family
