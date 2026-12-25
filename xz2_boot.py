@@ -154,32 +154,37 @@ class LiveUc:
     """Unicorn that keeps time by the PC's clock. A camera millisecond ends when the emulated processor has had TICK seconds
     to itself; time spent in this script (hardware accesses, pictures) does not count, so a slow PC gives a slow camera
     and not one that runs out of time. When a millisecond is up, the next hardware access or hook ends the run instead of
-    doing its work; Unicorn then repeats that instruction when the run goes on. Stopping from another thread is not safe
-    near an access, as it may be carried out twice, so the watchdog does that only after a long stretch without any."""
-    TICK, QUIET, SPEED = 0.001, 0.008, None
+    doing its work; Unicorn then repeats that instruction when the run goes on. In stretches without any, a second thread ends
+    the run. It must not do so while an access is being handled, which would then be carried out twice: busy tells it."""
+    TICK, QUIET, SPEED = 0.001, 0.0003, None
 
     def __init__(self, *a):
         if LiveUc.SPEED is None:
             LiveUc.SPEED = 0
             LiveUc.SPEED = calibrate()
         self.uc = Uc(*a)
+        self.cost = [0.0, 0.0, 0.0, 0, 0]                   # seconds running, handling accesses, over time; accesses, runs
         self.due, self.left, self.seen, self.busy, self.going = float("inf"), self.TICK, 0.0, True, True
 
     def _gate(self, fn, late):
-        clock = time.perf_counter
+        clock, cost = time.perf_counter, self.cost
 
         def gated(*a):
+            self.busy = True                                # before looking at the clock, or the watchdog could slip in between
             t = clock()
             if t > self.due:
                 self.due = float("inf")
                 self.left = 0
                 self.uc.emu_stop()
                 return late
-            self.busy, self.seen = True, t
+            self.seen = t
             try:
                 return fn(*a)
             finally:
-                self.due += clock() - t
+                t = clock() - t
+                self.due += t
+                cost[1] += t
+                cost[3] += 1
                 self.busy = False
         return gated
 
@@ -200,20 +205,39 @@ class LiveUc:
         self.left = self.TICK
 
     def emu_start(self, *a):
-        self.due, self.busy = time.perf_counter() + self.left, False
+        t = time.perf_counter()
+        self.due, self.busy = t + self.left, False
         try:
             self.uc.emu_start(*a)
         finally:
-            self.busy = True
+            self.busy, end = True, time.perf_counter()
             if self.left:
-                self.left = max(1e-6, self.due - time.perf_counter())
+                self.left = max(1e-6, self.due - end)
+                self.cost[2] += max(0.0, end - self.due)
             self.due = float("inf")
+            self.cost[0] += end - t
+            self.cost[4] += 1
 
     def watch(self):
         while self.going:
-            time.sleep(0.004)
+            time.sleep(0.0005)
             if not self.busy and time.perf_counter() > self.due + self.QUIET:
                 self.uc.emu_stop()
+
+
+def quick_pc(uc):
+    """A function that reads the program counter. Asked for at most hardware accesses, so it goes past Unicorn's slow Python layer."""
+    try:
+        from unicorn.unicorn_py3.unicorn import uclib
+        read, engine, value = uclib.uc_reg_read, uc._uch, ctypes.c_uint32()
+        where = ctypes.byref(value)
+    except (ImportError, AttributeError):
+        return lambda: uc.reg_read(A.UC_ARM_REG_PC)
+
+    def pc():
+        read(engine, A.UC_ARM_REG_PC, where)
+        return value.value
+    return pc
 
 
 REFERENCE, ENOUGH = 285, 0.0004                             # rounds per ms on the PC this was tuned on, and what the firmware needs there
@@ -252,6 +276,7 @@ class XZ2:
         uc = self.uc = (LiveUc if live else Uc)(UC_ARCH_ARM, UC_MODE_ARM)
         self.live = live                                    # about real-time speed, but no two runs are exactly the same
         uc.ctl_set_cpu_model(A.UC_CPU_ARM_946)
+        self.at_pc = quick_pc(uc)
         self.ram = (ctypes.c_char * RAM)()
         self.host = ctypes.addressof(self.ram)
         for a in (0, 0x40000000, 0x60000000):
@@ -371,8 +396,9 @@ class XZ2:
 
     # memory-mapped I/O
     def _read(self, uc, off, size, base):
-        a, pc, mask = base + off, uc.reg_read(A.UC_ARM_REG_PC), (1 << 8 * size) - 1
-        self.first.setdefault(a, ("r", pc))
+        a, mask = base + off, (1 << 8 * size) - 1
+        if a not in self.first:
+            self.first[a] = "r", self.at_pc()
         if a == INTC:
             return self.active()
         if a in self.fixed:
@@ -401,7 +427,7 @@ class XZ2:
             return int(self.clock + self.ms / 1000) & mask
         if INPUTS <= a < INPUTS + 0x400:                    # buttons, clock and power inputs: hold still
             return self.reg.get(a, 0xFFFFFFFF if a & 0xFFF in (0x310, 0x314) else 0) & mask
-        v, key = self.reg.get(a, 0), (pc, a)
+        v, key = self.reg.get(a, 0), (self.at_pc(), a)
         self.by_reg.setdefault(a, set()).add(key)
         n = self.repeat[key] = self.repeat.get(key, 0) + 1
         if n > (4096 if a in self.reg else 64):             # a register the firmware set itself is probably settled
@@ -411,7 +437,8 @@ class XZ2:
 
     def _write(self, uc, off, size, v, base):
         a = base + off
-        self.first.setdefault(a, ("w", uc.reg_read(A.UC_ARM_REG_PC)))
+        if a not in self.first:
+            self.first[a] = "w", self.at_pc()
         if INTC + 4 <= a < INTC + 0x14 and size == 4:       # write 0 to a bit = acknowledge
             self.pending &= ~((~v & 0xFFFFFFFF) << 8 * (a - INTC - 4))
         elif TIMERS <= a < TIMERS + 0x60 and not a & 3:
@@ -507,6 +534,8 @@ class XZ2:
                     continue
                 pic["to"].append(dst)
                 size = min(pitch // 2, round(h * pic["size"][0] / pic["size"][1] / 16) * 16), h
+                if size[0] < 16:                            # not a picture
+                    continue
                 out = resize_ycbycr(pic["pixels"], pic["size"], size)
                 for y in range(h):
                     ctypes.memmove(self.host + dst + y * pitch, out[y * size[0] * 2:(y + 1) * size[0] * 2], size[0] * 2)
@@ -630,6 +659,8 @@ class XZ2:
             if self.why == ("exception", 2):
                 self.swi += 1
                 pc = self._enter(0x13, 0x08, pc)
+            elif self.live and self.why is None and uc.left > uc.TICK / 10:
+                continue                                    # a late stop meant for the run before
             elif self.why in ("tick", "wfi") or self.live and self.why is None:
                 if self.live:
                     uc.new_tick()
@@ -1150,7 +1181,8 @@ class LabCamera(Camera):
     def _write(self, uc, off, size, v, base):
         a = base + off
         if a >> 12 == USB >> 12:
-            self.first.setdefault(a, ("w", uc.reg_read(A.UC_ARM_REG_PC)))
+            if a not in self.first:
+                self.first[a] = "w", self.at_pc()
             self.reg[a] = self.usb.write(a & 0xFFF, v)
         elif a == HDMI + 4:                                 # interrupt flags: write 1 to clear
             self.reg[a] = self.reg.get(a, 0) & ~v
@@ -1288,7 +1320,7 @@ class LabCamera(Camera):
         if not (0 < h <= 1080 and 0 < pitch <= 8192):
             return
         frame = photograph(self.PICTURE, pitch // 4, h) if self.PICTURE else chart(pitch // 4, h, self.frames * 4)
-        if self.decoded is not None and self.ms > self.decoded + 300:       # back from playback: its photo is no longer read
+        if self.decoded is not None and self.ms > self.decoded + 300:       # live view again: the photo is no longer read
             self.pictures, self.decoded = {}, None
         dst = self.reg[VIDEO] * 4 % RAM
         if dst and dst + len(frame) <= RAM:
@@ -1309,6 +1341,7 @@ class LabCamera(Camera):
                 out = photograph(self.PICTURE, w // 2, h) if self.PICTURE else chart(w // 2, h, 0)
                 ctypes.memmove(self.host + at, out, len(out))
                 self.picture(at, (w, h), out)
+                self.decoded = self.ms + 700                # time for the review screen and thumbnail to be made
         super()._scale()
 
 

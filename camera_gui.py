@@ -10,11 +10,13 @@ Without a file name it asks for one: either the original update file, or 00_MAIN
 folder. Nothing is written to the firmware files or to any device.
 """
 import calendar
+import collections
 import hashlib
 import itertools
 import json
 import multiprocessing as mp
 import os
+import platform
 import queue
 import subprocess
 import sys
@@ -27,11 +29,11 @@ import zipfile
 
 import xz2_boot as x
 
-VERSION = "0.3"
+VERSION = "0.4"
 SOURCE = "https://github.com/Knix6593/om-san-emu"
 HERE = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))        # inside the .exe, or this folder
 HOME = os.path.join(os.path.expanduser("~"), ".om-san-emu")
-CONFIG, STATE, ERRORS = (os.path.join(HOME, n) for n in ("config.json", "xz2.zip", "errors.txt"))
+CONFIG, STATE, ERRORS, REPORT = (os.path.join(HOME, n) for n in ("config.json", "xz2.zip", "errors.txt", "speed.txt"))
 SCENES = {"Colour bars": None, "Bird": os.path.join(HERE, "images", "bird.png")}
 MODES = ("-", "iAUTO", "P", "A", "S", "M", "C1", "C2", "SCN", "ART")
 
@@ -118,16 +120,66 @@ def note_error(text):
 
 # ---- the camera, in a process of its own ------------------------------------------------------------------------
 
+class WrongFile(Exception):
+    pass
+
+
+class Post:
+    """Sends messages to the window from a thread, so that the camera never waits for the window to read them. Of the
+    pictures only the newest is kept."""
+    def __init__(self, pipe):
+        self.pipe, self.messages, self.frame, self.wake, self.broken = pipe, queue.SimpleQueue(), None, threading.Event(), False
+        self.thread = threading.Thread(target=self.run, daemon=True)
+        self.thread.start()
+
+    def send(self, *what):
+        if self.broken:
+            raise BrokenPipeError
+        if what[0] == "frame":
+            self.frame = what
+        else:
+            self.messages.put(what)
+        self.wake.set()
+
+    def run(self):
+        try:
+            while True:
+                self.wake.wait()
+                self.wake.clear()
+                while not self.messages.empty():
+                    what = self.messages.get()
+                    if what is None:
+                        return
+                    if what[0] == "state":
+                        self.frame = None                   # belongs to the time before
+                    self.pipe.send(what)
+                frame, self.frame = self.frame, None
+                if frame:
+                    self.pipe.send(frame)
+        except (OSError, ValueError):
+            self.broken = True
+
+    def finish(self):
+        self.messages.put(None)
+        self.wake.set()
+        self.thread.join(10)
+
+
 class Runner:
     """Runs the emulator, takes commands from the window, and sends it pictures, sounds and messages."""
     FRAME = 0.08                                            # seconds between pictures, at least
 
-    def __init__(self, pipe, path):
+    def __init__(self, pipe, path, post):
         self.pipe, self.m, self.plugged, self.has_card, self.mode = pipe, None, {}, True, 2
         self.light, self.focus, self.picture, self.down, self.quit = 1500.0, 1050, None, {}, False
         self.heard, self.last, self.sent, self.usb_said, self.speed = 0, None, 0.0, 0, (time.perf_counter(), 0)
+        self.post = post
+        self.rows, self.asleep, self.did = collections.deque(maxlen=180), 0.0, []
         self.tell("state", "loading")
-        self.image, *self.nd = load_firmware(path)
+        try:
+            self.image, *self.nd = load_firmware(path)
+        except ValueError as e:
+            raise WrongFile(str(e)) from None
         waiting = []
         self.parts, self.card, self.backup = load_state(*self.nd) or (None, x.blank_card(), bytearray(256))
         if not self.backup[0xA] & 2:                        # a setup that was never finished: do it again, but keep the card
@@ -144,8 +196,8 @@ class Runner:
             waiting = []
             while self.pipe.poll():                         # buttons tried meanwhile were not meant for this
                 waiting.append(self.pipe.recv())
-        self.tell("pc", x.LiveUc.SPEED / x.REFERENCE)
         self.power_on()
+        self.tell("pc", x.LiveUc.SPEED / x.REFERENCE)
         for what, *a in waiting:
             if what not in ("button", "shutter", "turn", "ring", "battery"):
                 self.command(what, *a)
@@ -185,7 +237,7 @@ class Runner:
         off()
 
     def tell(self, *what):
-        self.pipe.send(what)
+        self.post.send(*what)
 
     def power_on(self):
         self.tell("state", "on")
@@ -212,7 +264,11 @@ class Runner:
 
     def command(self, what, *a):
         m = self.m
-        if what == "quit":
+        if what in ("button", "shutter", "mode", "plug", "turn", "ring", "picture") and a[-1] is not False:
+            self.did.append(":".join(str(v) for v in (what, *a) if v is not True))
+        if what == "report":
+            self.report()
+        elif what == "quit":
             self.quit = True
             if m and not m.off:
                 m.press("power", m.ms + 1, 150)
@@ -302,11 +358,30 @@ class Runner:
         self.usb_said = len(m.usb.log)
         self.show()
         if now - self.speed[0] > 1:
-            self.tell("speed", (m.ms - self.speed[1]) / 1000 / (now - self.speed[0]))
+            real = now - self.speed[0]
+            self.tell("speed", (m.ms - self.speed[1]) / 1000 / real)
+            run, handling, over, accesses, _ = m.uc.cost
+            self.rows.append((time.strftime("%H:%M:%S"), (m.ms - self.speed[1]) / 10 / real, (run - handling - over) / real * 100,
+                              handling / real * 100, over / real * 100, self.asleep / real * 100,
+                              (real - run - self.asleep) / real * 100, accesses / max(1, m.ms - self.speed[1]), " ".join(self.did)))
+            m.uc.cost[:], self.asleep, self.did = [0.0, 0.0, 0.0, 0, 0], 0.0, []
             self.speed = (now, m.ms)
             m.photos.clear()
             for log in (m.scaled, m.jpegs, m.encoded, m.fills, m.flash_log, m.internal.log, m.finder.log, m.started):
                 del log[:-50]
+
+    def report(self):
+        """The last three minutes, second by second: where the time went."""
+        os.makedirs(HOME, exist_ok=True)
+        with open(REPORT, "w", encoding="utf-8") as f:
+            f.write(f"om-san-emu {VERSION}, {platform.platform()}, {platform.processor()}, {os.cpu_count()} threads, Python {platform.python_version()}\n"
+                    f"emulates {x.LiveUc.SPEED:.0f} rounds per ms ({x.REFERENCE} on the tuning PC), {x.LiveUc.TICK * 1000:.2f} ms per camera ms\n\n"
+                    "camera: speed, 100 = real. Of each second, in percent: firmware = running it, hardware = answering its accesses,\n"
+                    "over = milliseconds that ended late, idle = waiting for real time, rest = everything else in the emulator.\n\n"
+                    "time      camera firmware hardware  over  idle  rest accesses/ms  used\n")
+            for at, *n, did in self.rows:
+                f.write(f"{at} {n[0]:7.0f} {n[1]:8.0f} {n[2]:8.0f} {n[3]:5.0f} {n[4]:5.0f} {n[5]:5.0f} {n[6]:11.0f}  {did}\n")
+        self.tell("log", "Speed report saved")
 
     def loop(self):
         while True:
@@ -331,22 +406,27 @@ class Runner:
                 return
             ahead = m.ms / 1000 - (time.perf_counter() - self.start)
             if ahead > 0.02:
+                t = time.perf_counter()
                 time.sleep(ahead - 0.01)
+                self.asleep += time.perf_counter() - t
             elif ahead < -0.5:
                 self.start = time.perf_counter() - m.ms / 1000              # too slow to keep up: do not rush later
 
 
 def camera_process(pipe, path):
+    post = Post(pipe)
     try:
-        Runner(pipe, path).loop()
-        pipe.send(("state", "gone"))
+        Runner(pipe, path, post).loop()
+        post.send("state", "gone")
     except (EOFError, BrokenPipeError, KeyboardInterrupt):
         pass
-    except ValueError as e:
-        pipe.send(("state", "refused", str(e)))
+    except WrongFile as e:
+        post.send("state", "refused", str(e))
     except Exception:
         note_error(traceback.format_exc())
-        pipe.send(("state", "crashed", traceback.format_exc()))
+        post.send("state", "crashed", traceback.format_exc())
+    finally:
+        post.finish()
 
 
 # ---- sound ------------------------------------------------------------------------------------------------------
@@ -432,7 +512,7 @@ class Window:
                 ("Camera", (("Power", lambda: (self.touch("power", True), self.tk.after(150, self.touch, "power", False))),
                             ("Take out the battery", lambda: self.send("battery")), None,
                             ("Factory reset and empty card...", self.reset))),
-                ("Help", (("Keyboard and mouse", self.help), ("About", self.about)))):
+                ("Help", (("Keyboard and mouse", self.help), ("Save speed report", self.report), ("About", self.about)))):
             m = T.Menu(bar, tearoff=0)
             for item in items:
                 m.add_command(label=item[0], command=item[1]) if item else m.add_separator()
@@ -445,6 +525,10 @@ class Window:
                             "Space = shutter, F = focus only\n+ and - = zoom, [ and ] = rear dial\n\n"
                             "Shutter: click to focus and shoot, right-click and hold to focus only.\n"
                             "Dials: turn them with the mouse wheel.\n\nIf the camera gets stuck, take out the battery.")
+
+    def report(self):
+        self.send("report")
+        self.tk.after(1000, show_folder, HOME)
 
     def about(self):
         from tkinter import messagebox
