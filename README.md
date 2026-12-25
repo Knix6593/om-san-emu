@@ -10,7 +10,7 @@ PC, from reset, with the hardware around it modelled in Python.
 
 ![The camera window](images/gui.png)
 
-*The picture is a drawn test chart, because there is no image sensor. The menus, icons, file handling and exposure
+*The picture is a test chart, because there is no image sensor; a bird photo can be put in front of the lens instead. The menus, icons, file handling and exposure
 numbers come from the firmware.*
 
 ## What works
@@ -81,7 +81,7 @@ camera goes through its own first-time setup: language, date and home city. Afte
   F = focus only, + and - = zoom, [ and ] = rear dial, 1 and 2 = Fn1 and Fn2. The status line names whatever the mouse is over.
 - **Shutter:** a click focuses and shoots. Right-click and hold only focuses.
 - **Dials:** turn them with the mouse wheel. On the mode dial you can also click a mode.
-- **Panel on the right:** front controls, cables, viewfinder, card, light, focus distance, and saving your photos.
+- **Panel on the right:** front controls, cables, viewfinder, card, what is in front of the lens (colour bars or a bird, light, distance), and saving your photos.
 - **If it gets stuck,** take out the battery and switch it on again. The movie button does this for now.
 
 Settings, internal memory and card are kept in `.om-san-emu` in your home folder. The clock follows your PC. Sounds play
@@ -113,6 +113,7 @@ connected unless you give a hold time:
 | `--press vf4@3000 --press vf-button@4000+150` | viewfinder (`vf2`, `vf3`, `vf4`) and its button |
 | `--no-card` | use internal memory; photos go to `shot/internal/` |
 | `--light 40000` | scene brightness |
+| `--picture images/bird.png` | photograph this image instead of the test chart |
 | `--jammed-lens` | see the camera's own error handling |
 
 ![USB, HDMI, AV, viewfinder, internal memory and jammed lens](images/connections.png)

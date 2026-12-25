@@ -51,6 +51,7 @@ values; those are the "guessed polls".
 import argparse
 import collections
 import ctypes
+import functools
 import hashlib
 import json
 import math
@@ -237,7 +238,7 @@ class XZ2:
             0xF0100598: lambda: self.reg.get(0xF0100598, 0) & ~0x3FF0000 | self.line() << 16,
             0xF010059C: lambda: self.line() << 16,
             STATS + 0xF4: lambda: self.reg.get(STATS + 0xC0, 0), STATS + 0xFC: lambda: self.reg.get(STATS + 0xD0, 0)})
-        self.exposed, self.pictures = 0, {}
+        self.exposed, self.pictures, self.decoded = 0, {}, None
         self.done, self.jobs = {ENGINE: 0, RESIZER: 0}, []  # finished channels; (ms, block) still running
         self.frame_t0, self.frames = 0, 0                   # above: long exposures always read as on their last frame
         self.jpegs, self.copies, self.encoded, self.photos, self.scaled = [], 0, [], [], []
@@ -507,6 +508,7 @@ class XZ2:
             self.on_jpeg(data[:data.find(b"\xff\xd9") + 2])
             line = to_ycbycr(data, w, h)
             self.picture(dst, (w, h), line)
+            self.decoded = self.ms
             if dst + h * pitch * 4 <= RAM:                  # otherwise a ring of lines, read by the resizer as it goes
                 for y in range(h):
                     ctypes.memmove(self.host + dst + y * pitch * 4, line[y * w * 2:(y + 1) * w * 2], w * 2)
@@ -1214,6 +1216,7 @@ class LabCamera(Camera):
         self.pins[2] = self.pins[2] & ~0x400 if self.focus_at <= self.FOCUS_HOME else self.pins[2] | 0x400
 
     ZOOM_SPEED = 1.0                                        # encoder pulses per millisecond at full drive, a guess
+    PICTURE = None                                          # an image file to photograph instead of the test chart
     SCENE = 1500.0                                          # brightness reading per millisecond of exposure
     FOCUS_AT, FOCUS, SHARP = 1050, 0x6FE08148, 40           # stepper position of the subject; where the firmware counts it; peak width
 
@@ -1229,14 +1232,16 @@ class LabCamera(Camera):
                 ctypes.memmove(self.host + dst, struct.pack("<H", int(v)) * (n // 2), n)
 
     def _picture(self):
-        """Colour bars, a grey ramp and a moving marker, in the buffers the image processor was given."""
+        """What the lens sees: PICTURE, or colour bars, a grey ramp and a moving marker. It goes into the buffers the image processor was given."""
         h, pitch = self.reg.get(IMAGE + 0x10, 0), self.reg.get(IMAGE + 0x14, 0) * 4
         bufs = [self.reg.get(IMAGE + 0x80 + 4 * i, 0) for i in range(4)]
         if not self.reg.get(0xF0180000) or self.reg.get(VIDEO, 0) not in bufs:      # processor off, or not on display
             return
         if not (0 < h <= 1080 and 0 < pitch <= 8192):
             return
-        frame = chart(pitch // 4, h, self.frames * 4)
+        frame = photograph(self.PICTURE, pitch // 4, h) if self.PICTURE else chart(pitch // 4, h, self.frames * 4)
+        if self.decoded is not None and self.ms > self.decoded + 300:       # back from playback: its photo is no longer read
+            self.pictures, self.decoded = {}, None
         dst = self.reg[VIDEO] * 4 % RAM
         if dst and dst + len(frame) <= RAM:
             ctypes.memmove(self.host + dst, frame, len(frame))
@@ -1253,10 +1258,21 @@ class LabCamera(Camera):
                 pw, ph = next(iter(self.pictures.values()))["size"]
                 h = w * ph // pw
             if not self.near(at) and w >= 320 and h >= 240 and at + w * h * 2 <= RAM:
-                out = chart(w // 2, h, 0)
+                out = photograph(self.PICTURE, w // 2, h) if self.PICTURE else chart(w // 2, h, 0)
                 ctypes.memmove(self.host + at, out, len(out))
                 self.picture(at, (w, h), out)
         super()._scale()
+
+
+@functools.lru_cache(4)
+def photograph(path, n, h):
+    """The middle of an image file, filling n pairs of Y Cb Y Cr pixels by h lines."""
+    from PIL import Image, ImageOps
+    with Image.open(path) as im:
+        y, cb, cr = ImageOps.fit(ImageOps.exif_transpose(im).convert("RGB"), (n * 2, h), Image.BICUBIC).convert("YCbCr").split()
+    out = bytearray(n * 4 * h)
+    out[0::2], out[1::4], out[3::4] = y.tobytes(), cb.tobytes()[0::2], cr.tobytes()[0::2]
+    return bytes(out)
 
 
 def chart(n, h, shift):
@@ -1413,6 +1429,7 @@ def main():
     ap.add_argument("--live", action="store_true", help="much faster, but no two runs are exactly the same")
     ap.add_argument("--no-card", action="store_true", help="empty card slot")
     ap.add_argument("--light", type=float, default=1500, help="scene brightness: 30 dark room, 1500 indoors (default), 40000 sun")
+    ap.add_argument("--picture", metavar="FILE", help="photograph this image instead of the test chart, e.g. images/bird.png")
     ap.add_argument("--jammed-lens", action="store_true", help="the zoom motor does not turn")
     ap.add_argument("--real-sensor", action="store_true", help="leave out the sensor stand-in")
     names = [*CONTROLS, *(p for p in PLUGS if p not in CONTROLS), "vf-button"]
@@ -1430,6 +1447,8 @@ def main():
         presses.append((kind, n, int(ms), int(held or 0)))
     if presses and not a.nd1:
         ap.error("--press needs --nd1 and --nd2")
+    if a.picture and not os.path.isfile(a.picture):
+        ap.error(f"--picture {a.picture}: no such file")
     if bool(a.nd1) != bool(a.nd2):
         ap.error("give both --nd1 and --nd2, or neither")
     with open(a.image, "rb") as f:
@@ -1443,7 +1462,7 @@ def main():
                 nd.append(f.read())
             if nd[-1][:4] != magic:
                 sys.exit(f"{path} does not start with {magic.decode()}. Re-split with the current san_probe.py.")
-        LabCamera.SCENE = a.light
+        LabCamera.SCENE, LabCamera.PICTURE = a.light, a.picture
         first = LabCamera(image, *nd, period=a.period, card=blank_card(), live=a.live)
         until = time.time() + max(120, a.seconds)
         while first.ms < 8000 and time.time() < until and first.stop_reason == "time limit":     # settings are saved by then

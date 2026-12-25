@@ -32,6 +32,7 @@ SOURCE = "https://github.com/Knix6593/om-san-emu"
 HERE = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))        # inside the .exe, or this folder
 HOME = os.path.join(os.path.expanduser("~"), ".om-san-emu")
 CONFIG, STATE, ERRORS = (os.path.join(HOME, n) for n in ("config.json", "xz2.zip", "errors.txt"))
+SCENES = {"Colour bars": None, "Bird": os.path.join(HERE, "images", "bird.png")}
 MODES = ("-", "iAUTO", "P", "A", "S", "M", "C1", "C2", "SCN", "ART")
 
 
@@ -123,14 +124,19 @@ class Runner:
 
     def __init__(self, pipe, path):
         self.pipe, self.m, self.plugged, self.has_card, self.mode = pipe, None, {}, True, 2
-        self.light, self.focus, self.down, self.quit = 1500.0, 1050, {}, False
+        self.light, self.focus, self.picture, self.down, self.quit = 1500.0, 1050, None, {}, False
         self.heard, self.last, self.sent, self.usb_said, self.speed = 0, None, 0.0, 0, (time.perf_counter(), 0)
         self.tell("state", "loading")
         self.image, *self.nd = load_firmware(path)
         self.parts, self.card, self.backup = load_state(*self.nd) or (None, x.blank_card(), bytearray(256))
         if self.parts is None:
             self.tell("state", "first")
-            self.first_start()
+            for _ in range(4):                              # a busy PC can make the camera miss a key
+                self.first_start()
+                if self.backup[0xA] & 2:                    # date set, which is the last thing it asks for
+                    break
+                self.parts, self.backup = None, bytearray(256)
+            self.backup[0xA] |= 1                           # assumed to be the chip's "power was never lost" bit
         self.power_on()
 
     def camera(self):
@@ -165,7 +171,6 @@ class Runner:
             run(550)
         run(1500)
         off()
-        self.backup[0xA] |= 1                               # assumed to be the chip's "power was never lost" bit
 
     def tell(self, *what):
         self.pipe.send(what)
@@ -191,7 +196,7 @@ class Runner:
         self.tell("state", "off")
 
     def scene(self):
-        self.m.SCENE, self.m.FOCUS_AT = self.light, self.focus
+        self.m.SCENE, self.m.FOCUS_AT, self.m.PICTURE = self.light, self.focus, self.picture
 
     def command(self, what, *a):
         m = self.m
@@ -236,6 +241,10 @@ class Runner:
                 getattr(m, what)(a[0])
         elif what == "light":
             self.light = a[0]
+            if m:
+                self.scene()
+        elif what == "picture":
+            self.picture = SCENES[a[0]]
             if m:
                 self.scene()
         elif what == "distance":
@@ -737,6 +746,13 @@ class Window:
         check(f, "Memory card", lambda on: self.send("card", on), True)
 
         f = group("In front of the lens")
+        row = ttk.Frame(f)
+        row.pack(fill="x", pady=(0, 4))
+        ttk.Label(row, text="Picture").pack(side="left")
+        self.scene = ttk.Combobox(row, values=list(SCENES), width=11, state="readonly", takefocus=0)
+        self.scene.set("Colour bars")
+        self.scene.pack(side="right")
+        self.scene.bind("<<ComboboxSelected>>", lambda e: (self.scene.selection_clear(), self.tk.focus_set(), self.send("picture", self.scene.get())))
         for text, a, b, at, command in (("Brightness", 1.3, 4.7, 3.18, lambda v: self.send("light", 10 ** float(v))),
                                         ("Subject position", 970, 1150, 1050, lambda v: self.send("distance", round(float(v))))):
             ttk.Label(f, text=text).pack(anchor="w")
