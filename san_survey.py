@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""san_survey.py - how much another Sanyo-built camera shares with the XZ-2.
+"""san_survey.py - how much another Sanyo-built camera shares with the XZ-2, at a first look (san_port.py goes deeper).
 
     py san_survey.py XZ2.bin OTHER.bin [MORE.bin ...] [--no-start] [--csv FILE]
 
@@ -22,7 +22,7 @@ import sys
 
 import numpy as np
 
-import san_probe
+import san_port
 
 # XZ-2 v1.3: routine, start, number of instructions to compare
 ROUTINES = (("reset", 0x0, 1), ("interrupt entry", 0x84C, 34), ("wait for interrupt", 0xBE8, 3), ("delay loop", 0xBDC, 3),
@@ -37,28 +37,6 @@ BLOCKS = {                                                  # what xz2_boot.py m
     0xF008: "pins", 0xF009: "zoom motor", 0xF00B: "pin functions", 0xF010: "sensor timing", 0xF011: "raw development, scaler",
     0xF015: "sound, analogue inputs", 0xF016: "memory copy", 0xF018: "image processor", 0xF019: "display, HDMI",
     0xF01A: "resizer", 0xF01B: "JPEG"}
-
-
-def program(path):
-    """The main program of a firmware file, and its version text."""
-    raw = open(path, "rb").read()
-    if san_probe.looks_arm(san_probe.words(raw[:0x400000]))[0]:
-        return raw, ""
-    best = None
-    for perm, invert in ((san_probe.SAN, True), (san_probe.IDENT, False), (san_probe.OLY, True), (san_probe.IDENT, True)):
-        img = san_probe.unscramble(raw, perm, invert)
-        found = [r for r in san_probe.records(img) if len(img) >= r[4] + r[5]]
-        if found:
-            best = img, found
-            break
-    if not best:
-        raise ValueError("no readable record header: another scramble, compressed or encrypted (san_probe.py tells more)")
-    img, found = best
-    code = [r for r in found if san_probe.looks_arm(san_probe.words(img[r[4]:r[4] + r[5]][:0x400000]))[0]]
-    if not code:
-        raise ValueError("no ARM program among its records " + ", ".join(r[1] for r in found) + ": not one of this family")
-    r = max(code, key=lambda r: r[5])
-    return img[r[4]:r[4] + r[5]], " ".join(f"{k}={v}" for k, v in r[3].items() if k in ("VER", "DVR"))
 
 
 class Code:
@@ -162,14 +140,13 @@ def main():
     ap.add_argument("--no-start", action="store_true", help="do not try to run them")
     ap.add_argument("--csv", metavar="FILE", help="also write the summary as a table")
     a = ap.parse_args()
-    known = Code(program(a.xz2)[0])
+    known = Code(san_port.main_program(a.xz2))
     known.unique = np.unique(known.runs())
     rows = []
     for path in a.others:
         name = os.path.splitext(os.path.basename(path))[0]
         try:
-            data, version = program(path)
-            rows.append(survey(known, f"{name} {version}".strip(), Code(data), not a.no_start))
+            rows.append(survey(known, name, Code(san_port.main_program(path)), not a.no_start))
         except (OSError, ValueError) as e:
             print(f"\n{name}: {e}")
             rows.append({"camera": name, "start": str(e)})

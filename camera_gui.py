@@ -11,7 +11,6 @@ folder. Nothing is written to the firmware files or to any device.
 """
 import calendar
 import collections
-import hashlib
 import itertools
 import json
 import multiprocessing as mp
@@ -30,7 +29,7 @@ import zipfile
 import xz2_boot as x
 import xz2_sound
 
-VERSION = "0.7"
+VERSION = "0.8"
 SOURCE = "https://github.com/Knix6593/om-san-emu"
 HERE = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))        # inside the .exe, or this folder
 HOME = os.path.join(os.path.expanduser("~"), ".om-san-emu")
@@ -43,30 +42,12 @@ MODES = ("-", "iAUTO", "P", "A", "S", "M", "C1", "C2", "SCN", "ART")
 
 def load_firmware(path):
     """(main, nd1, nd2) from the update file, or from split records."""
-    with open(path, "rb") as f:
-        data = f.read()
-    if hashlib.sha256(data).hexdigest() == x.SHA256:
-        out, folder = [data], os.path.dirname(os.path.abspath(path))
-        for start, magic in (("01_ND1", b"321E"), ("02_ND2", b"021E")):
-            names = [n for n in os.listdir(folder) if start in n and n.lower().endswith(".bin")]
-            if not names:
-                raise ValueError(f"The {start} file must be in the same folder as the main program.")
-            with open(os.path.join(folder, names[0]), "rb") as f:
-                out.append(f.read())
-            if out[-1][:4] != magic:
-                raise ValueError(f"{names[0]} is not the record it is named after.")
-        return out
     import san_probe
-    found = {}
-    if len(data) > 1 << 20:
-        image = san_probe.unscramble(data, san_probe.SAN, True)
-        for _, kind, _, _, at, n in san_probe.records(image):
-            found[kind] = image[at:at + n]
-    if "MAIN" not in found:
-        raise ValueError("This is neither an Olympus SAN_E update file nor the XZ-2 main program.")
-    if hashlib.sha256(found["MAIN"]).hexdigest() != x.SHA256 or not {"ND1", "ND2"} <= set(found):
-        raise ValueError("This update is not for the XZ-2, version 1.3. Only that version is supported.")
-    return [found["MAIN"], found["ND1"], found["ND2"]]
+    model, *data = san_probe.load_update(path)
+    if model is not x.san_models.XZ2:
+        raise ValueError(f"This is the {model['name']}'s firmware. This window is only for the XZ-2, version 1.3, so far; "
+                         "the other camera runs from the command line with xz2_boot.py.")
+    return data
 
 
 def fresh_parts(nd1, nd2):
@@ -211,36 +192,18 @@ class Runner:
         return m
 
     def first_start(self):
-        """What a new owner does: switch on, off, and on again, choose English, and set the date and home city. Then what
-        the factory did: Menu > Reset. Without it some settings are bare zeros (movies at 60 pictures a second, picture mode Vivid)."""
-        def run(ms):
+        def run(m, ms):
             end, before = m.ms + ms, m.ms
             while m.ms < end:
                 m.run(5, until_ms=min(end, m.ms + 200))
                 self.setup, before = self.setup + m.ms - before, m.ms
                 self.tell("setup", min(99, self.setup // 410))
 
-        def off():
-            m.press("power", m.ms + 1, 150)
-            while not m.off and m.ms < 30000:
-                run(100)
-            run(2500)
+        def close(m):
             m.uc.going = False
 
-        m = self.camera()
-        run(8000)                                           # the camera writes its factory settings
-        off()
-        m = self.camera()
-        run(2600)
-        for key in ("ok", *("up", "right") * 4, "up", "ok", "ok"):
-            m.press(key, m.ms + 10)
-            run(550)
-        run(3500)
-        for key, wait in (("menu", 2500), ("ok", 700), ("down", 700), ("ok", 900), ("ok", 900), ("up", 700), ("ok", 2500), ("menu", 1000)):
-            m.press(key, m.ms + 10)
-            run(wait)
-        self.was_reset = bytes(m.uc.uc.mem_read(x.LabCamera.MOVIE_SIZE, 1)) == b"\1"
-        off()
+        self.m = None
+        self.was_reset = x.set_up(self.camera, run, close)
 
     def tell(self, *what):
         self.post.send(*what)

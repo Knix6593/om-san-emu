@@ -58,13 +58,10 @@ This repository contains no Olympus code, sounds or fonts, and please don't post
    ```
    Python must include tkinter for the window. The Windows and macOS installers from python.org do; on Linux, install
    `python3-tk`.
-3. For the command line only, split the update into its records (the window takes the update file as it is):
-   ```
-   py san_probe.py SAN_E_531_1300_0000_0000.bin --split split
-   ```
 
-On Linux and macOS, type `python3` instead of `py`. The command line needs these three files, and refuses a different main
-program because every address in it is specific to v1.3:
+On Linux and macOS, type `python3` instead of `py`. The window and the command line both take
+the update file as it is. Any other program is refused, because the addresses are specific to a version. These are the parts of the
+XZ-2 file, which `py san_probe.py SAN_E_531_1300_0000_0000.bin --split split` writes out:
 
 | File | SHA-256 |
 |---|---|
@@ -78,7 +75,7 @@ program because every address in it is specific to v1.3:
 py camera_gui.py
 ```
 
-or start `om-san-emu.exe`. Choose the update file (or `00_MAIN` from step 3) when it asks. The first start takes about 30 seconds, because the
+or start `om-san-emu.exe`. Choose the update file when it asks. The first start takes about 30 seconds, because the
 camera goes through its own first-time setup: language, date and home city, then Menu > Reset. After that it starts in a few seconds.
 
 - **Click** the buttons, or use the keyboard: arrows, Enter = OK, Esc = MENU, P = playback, I = INFO, Space = shutter,
@@ -101,7 +98,7 @@ when they are complete, so slideshow music is only heard after it stops.
 Useful for experiments that must repeat exactly, and for logs.
 
 ```
-py xz2_boot.py split/00_MAIN_00000000.bin --nd1 split/01_ND1_00B95DBC.bin --nd2 split/02_ND2_02516A1C.bin --camera-ms 11000 --press half@2000+2500 --press shutter@4200+300 --press play@7500 --out shot
+py xz2_boot.py SAN_E_531_1300_0000_0000.bin --camera-ms 11000 --press half@2000+2500 --press shutter@4200+300 --press play@7500 --out shot
 ```
 
 It takes a minute or two; add `--live` to make it several times faster, at the price of no two runs being exactly the
@@ -127,19 +124,41 @@ connected unless you give a hold time:
 
 ![USB, HDMI, AV, viewfinder, internal memory and jammed lens](images/connections.png)
 
-## Comparing another Sanyo-built camera
+## The XZ-10
 
-`san_survey.py` says how much another camera's firmware has in common with the XZ-2's: shared code, the kernel routines
-found again, the hardware registers, and what happens when it is started on this emulator. It only reads.
+The XZ-10 (firmware 1.1) has a newer chip and is the second camera on the same emulator. It starts, goes through its first-time
+setup, shows live view, and its buttons and menus work. **It cannot take photos or movies yet.** Command line only:
 
 ```
-py san_survey.py SAN_E_531_1300_0000_0000.bin OTHER.bin --csv survey.csv
+py xz2_boot.py SAN_E_546_1101_0000_0000.bin --live --camera-ms 9000 --press menu@6000 --out xz10
 ```
 
-No other camera has been surveyed yet, and none is expected to run without work.
+![The XZ-10's live view and menu](images/xz10.png)
+
+## Other Sanyo-built cameras
+
+[The Sanyo family](docs/sanyo-family.md) compares twelve models from the C-3020Z to the XZ-10. Two tools do this for any other file.
+They only read it.
+
+```
+py san_survey.py XZ2.bin OTHER.bin        a first look: shared code, kernel, registers, a trial start
+py san_port.py XZ2.bin OTHER.bin          where everything the emulator needs is in the other firmware
+```
+
+## Checking changes
+
+`san_check.py` runs both cameras through start, menus, photo, movie, touch and mode changes. These runs are identical every
+time, so screens, files, flash writes and register use are compared with `golden.json`. Then it checks in real time that photos show
+their scene, movies decode completely and play at the right pace, and the camera keeps up. After every run it looks for signs of
+trouble, such as interrupts nobody answers. It takes 10 to 15 minutes.
+
+```
+py san_check.py SAN_E_531_1300_0000_0000.bin SAN_E_546_1101_0000_0000.bin
+```
 
 ## Documentation
 
+- [The Sanyo family](docs/sanyo-family.md): other models, shared code, what differs on the XZ-10
 - [Architecture map](docs/xz2-architecture.md): registers, interrupts and firmware functions, by subsystem
 - [Boot, flash and kernel](docs/xz2-boot-flash-kernel.md): memory map, flash layout, RTOS, display
 - [Firmware container](docs/xz2-firmware-container.md): how the update file is scrambled and split, and the Sanyo family
@@ -154,11 +173,13 @@ This work was done with AI assistance: Claude, by Anthropic, wrote the code and 
 
 ## Plans
 
-1. A survey of other Sanyo-built Olympus models, from the C-700 to the XZ-10, and then a common layer for them
+1. Photos on the XZ-10, then the SZ-12 and further back along the family
 2. JPEG Edit, and what the colour settings do
 
 ## Credits
 
+- [om-emu](https://github.com/flatpanda/om-emu) by flatpanda (MIT): the idea of named places with one address table per camera, and of
+  recorded reference results. No code was taken
 - [olympus-sp550uz-re](https://github.com/Pixel-Meister/olympus-sp550uz-re) by Pixel-Meister: the SP-550UZ container,
   scramble and hardware map that this started from
 - [nikon-coolpix-research](https://github.com/daqwankoenig/nikon-coolpix-research) by daqwankoenig: the Nikon P500,

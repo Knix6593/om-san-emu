@@ -188,7 +188,8 @@ Playback zoom cuts its piece from that 1984 x 1488 copy: resizer source address,
 
 ## Touch screen
 A Cypress TrueTouch controller (register layout as in Linux's cyttsp driver) at 8-bit I2C address 8 on 0xE1100000: +2 number of
-touches, +3 X and +5 Y (big-endian), +8 finger number. Interrupt pin 4.10, interrupt 18, semaphore 0x75. The driver
+touches, +3 X and +5 Y (big-endian), +8 finger number. At start-up the driver writes 00 FF A5 00 01 .. 07 to
+registers 0 to 10: the boot loader's command to start the touch program, whose registers begin empty. Interrupt pin 4.10, interrupt 18, semaphore 0x75. The driver
 (0x686D04 to 0x688300) subtracts 13 and 15 and then mirrors both axes on 640 x 480: the panel is mounted upside down.
 
 ## Second processor (image stabiliser)
