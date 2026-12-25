@@ -19,15 +19,17 @@ numbers come from the firmware.*
 |---|---|
 | Window | A camera you can click, at about real-time speed on a normal PC |
 | Start-up | Cold boot to the shooting screen, including the real lens start-up |
-| Controls | Every button, dial, ring and switch is mapped |
-| Shooting | Metering, autofocus, zoom, taking a photo, saving a JPEG with EXIF, playback |
+| Controls | Every button, dial, ring and switch is mapped, and the touch screen works |
+| Shooting | Metering, autofocus, zoom, taking a photo, saving JPEG and RAW (ORF), playback with zoom, RAW Data Edit |
+| Second processor | Runs its own stabiliser program and talks to the main one; the picture itself does not shake |
 | Storage | SD card and internal memory, using the firmware's own file system code |
 | Sound | Beeps, shutter and slideshow music as WAV files; voice memo recording |
 | USB | Appears as a mass-storage disk to a virtual computer, which copies the photos |
 | Video out | HDMI (1080i tested) and analogue AV |
 | Accessory port | VF-2, VF-3 and VF-4 viewfinders |
 
-**Not done:** movie recording, raw development, MTP, printing, writing to the camera over USB, HDMI copy protection,
+**Not done:** movie recording, the effect of exposure and colour settings on the picture, JPEG Edit (its result stays black
+or unchanged), MTP, printing, writing to the camera over USB, HDMI copy protection,
 accessories other than viewfinders.
 
 ## The program for Windows
@@ -48,7 +50,7 @@ programs packed this way. If it stops working, look in `errors.txt` in the setti
 This repository contains no Olympus code, sounds or fonts, and please don't post any in issues or pull requests.
 
 1. Get the XZ-2 version 1.3 update file, `SAN_E_531_1300_0000_0000.bin`.
-2. Without the `.exe`: install Python 3 and the two packages:
+2. Without the `.exe`: install Python 3 and the packages:
    ```
    py -m pip install -r requirements.txt
    ```
@@ -80,6 +82,7 @@ camera goes through its own first-time setup: language, date and home city. Afte
 - **Click** the buttons, or use the keyboard: arrows, Enter = OK, Esc = MENU, P = playback, I = INFO, Space = shutter,
   F = focus only, + and - = zoom, [ and ] = rear dial, 1 and 2 = Fn1 and Fn2. The status line names whatever the mouse is over.
 - **Shutter:** a click focuses and shoots. Right-click and hold only focuses.
+- **Touch screen:** click the camera's screen to tap it, and drag to swipe.
 - **Dials:** turn them with the mouse wheel. On the mode dial you can also click a mode.
 - **Panel on the right:** front controls, cables, viewfinder, card, what is in front of the lens (colour bars or a bird, light, distance), and saving your photos.
 - **If it gets stuck,** take out the battery and switch it on again. The movie button does this for now.
@@ -121,6 +124,17 @@ connected unless you give a hold time:
 
 ![USB, HDMI, AV, viewfinder, internal memory and jammed lens](images/connections.png)
 
+## Comparing another Sanyo-built camera
+
+`san_survey.py` says how much another camera's firmware has in common with the XZ-2's: shared code, the kernel routines
+found again, the hardware registers, and what happens when it is started on this emulator. It only reads.
+
+```
+py san_survey.py SAN_E_531_1300_0000_0000.bin OTHER.bin --csv survey.csv
+```
+
+No other camera has been surveyed yet, and none is expected to run without work.
+
 ## Documentation
 
 - [Architecture map](docs/xz2-architecture.md): registers, interrupts and firmware functions, by subsystem
@@ -137,9 +151,9 @@ This work was done with AI assistance: Claude, by Anthropic, wrote the code and 
 
 ## Plans
 
-1. Raw (ORF) files and movie recording
-2. The touch screen, and the image stabiliser's own processor
-3. A common layer for other Sanyo-built Olympus models, such as the SP-550UZ
+1. A survey of other Sanyo-built Olympus models, from the C-700 to the XZ-10, and then a common layer for them
+2. Movie recording
+3. The aperture position sensor
 
 ## Credits
 

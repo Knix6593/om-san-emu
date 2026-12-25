@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """xz2_boot.py - runs the Olympus XZ-2 v1.3 main program (00_MAIN_00000000.bin) in Unicorn.
 
-    py -m pip install unicorn pillow
+    py -m pip install unicorn pillow numpy
     py xz2_boot.py 00_MAIN_00000000.bin --nd1 01_ND1_00B95DBC.bin --nd2 02_ND2_02516A1C.bin --camera-ms 4000 --out boot_out
 
 With both flash records it reaches the shooting screen. A blank virtual camera is powered on once so the
@@ -26,21 +26,22 @@ Nothing is written to the firmware files or to any device.
 
 MODELLED from the firmware's own drivers: interrupt controller, six timers, memory-fill and copy engines, JPEG
 encoder and decoder (need pillow), resizer and image-processor completion, sensor timing generator, buttons, mode
-dial, rear dial, front ring, zoom motor with encoder, end stops and vane, focus home sensor, audio engine, USB device
-controller, HDMI hot-plug and EDID bus, input clock, general-purpose pins, second-processor mailbox, clock-chip link,
+dial, rear dial, front ring, touch screen, raw development and scaling, zoom motor with encoder, end stops and vane, focus home sensor, audio engine, USB device
+controller, HDMI hot-plug and EDID bus, input clock, general-purpose pins, the second processor with its own program (xz2_stabiliser.py), clock-chip link,
 display pointers and palette, flash partitions and internal memory (at the firmware's read/write calls, not the
 OneNAND chip itself), CP15 TCM registers, IRQ/SWI entry, wait-for-interrupt.
 
 STAND-INS, which invent what the camera sees:
-  sensor  frame timing, an even scene of --light brightness that is sharpest at one focus position, and a drawn test chart in
-          place of live view and of the developed photo                  --real-sensor -> live view never starts
+  sensor  frame timing, an even scene of --light brightness that is sharpest at one focus position, a drawn test chart in
+          place of live view, and the same chart as raw sensor data for photos (xz2_image.py)                 --real-sensor -> live view never starts
   card    a blank 256 MB FAT16 card at the firmware's block read/write calls; the file system is the firmware's own
                                                                          --no-card     -> internal memory
   microphone  a 440 Hz tone
   television, computer, viewfinder   see above; the viewfinder answers at the firmware's I2C read/write calls
   The zoom motor's speed and far end stop are guesses.                   --jammed-lens -> "Zoom Error"
 
-NOT MODELLED: movie encoding (REC shows, nothing is saved), raw development, HDMI copy protection, printing, writing
+NOT MODELLED: movie encoding (REC shows, nothing is saved), what the settings do to the picture (exposure, white
+balance, picture modes, noise), the stabiliser's filters and lens group, HDMI copy protection, printing, writing
 to the camera over USB, remote cable, wireless flash.
 
 GUESSED: sensor-ADC readings (battery full, everything else mid-scale), TCM size, 60 Hz panel, 72 MHz sensor clock,
@@ -50,12 +51,14 @@ values; those are the "guessed polls".
 """
 import argparse
 import collections
+import concurrent.futures
 import ctypes
 import functools
 import hashlib
 import json
 import math
 import os
+import platform
 import struct
 import sys
 import threading
@@ -71,7 +74,10 @@ RAM = 0x10000000                       # 256 MB, seen at 0x0, 0x40000000 (uncach
 INTC, FILL = 0xE1E00000, 0xF0030000
 TIMERS, TICKS_MS = 0xE1E01000, 12000   # six timers, 0x10 apart, 12 MHz: +0 control (bits 31:8 period, bit 1 ended), +4 count, +8 run
 IRQ_TABLE = 0x6FDFF004                 # 128 x {handler, flags}
-CRE_TSK, STA_TSK, WFI, GET_TIME, DELAY = 0x3CF0, 0x3FA0, 0xBEC, 0x6F44, 0x4CF0
+# Places in the firmware itself. Other Sanyo-built cameras have the same routines elsewhere: san_survey.py finds them.
+KERNEL = {"create task": 0x3CF0, "start task": 0x3FA0, "wait for interrupt": 0xBEC,
+          "store delay loops": 0x1520}                      # how many delay loops fit in 16 us, measured at start-up
+LOOPS = 335                                                 # what a steady clock gives there
 TICK_IRQ, VSYNC_IRQ, NO_IRQ = 4, 24, 0x1F
 INPUTS, PINS = 0x80000000, 0xF0080000                    # buttons, clock, power; general-purpose pins
 JPEG, CODEC, JPEG_IRQ = 0xF01B0000, 0xE0800000, 30
@@ -99,8 +105,10 @@ AUDIO, AUDIO_IRQ = 0xF0150000, 38                          # plays a ring of sou
 AUDIO_CLOCKS = {0x2D: 44100, 0x31: 48000, 0x41: 32000, 0x40: 31488}                 # clock divider in 0xF0000020 -> base rate
 USB, USB_IRQS = 0xE1000000, (52, 55, 59)                  # Synopsys DesignWare core, device side
 HDMI, HDMI_IRQ, DDC = 0xF0194000, 126, 0xF00B1A4C        # layout as Samsung's S5P transmitter; the TV's bit-banged I2C bus
+TOUCH_IRQ = 18
 RING, RING_IRQS = 0xF01502F0, (100, 101)                 # two-phase encoder, bits 0 and 16
 PALETTES = 0x6FE0A898                                    # RAM addresses of the current 256-colour tables
+SCALER = 0xF011A000                                      # two output sizes at +8 and +C, lines << 16 | columns
 IMAGE, VIDEO = 0xF0180300, 0xF0190070                    # image-processor output; display's live-view buffers
 OVERLAY = (0xF0190130, 0xF0190250)                       # display's two 8-bit overlays, bottom one first
 SCREENS = (0xF00000, 0xF4B000, 0xF96000, 0xFE1000)       # 640x480, 8-bit palette index
@@ -108,14 +116,13 @@ IO = ((0x10000000, 0x30000000), (0x70000000, 0x20000000), (0xA0000000, 0x1000000
 
 
 def from_ycbycr(raw, w, h, tables):
-    """A 4:2:2 JPEG made with the given quantisation tables (zigzag order, as in the file)."""
+    """A 4:2:2 JPEG made with the given quantisation tables (row by row)."""
     import io
     from PIL import Image
     planes = [Image.frombytes("L", (w, h), raw[0::2])] + \
              [Image.frombytes("L", (w // 2, h), raw[i::4]).resize((w, h), Image.NEAREST) for i in (1, 3)]
     out = io.BytesIO()
-    natural = [[t[ZIGZAG.index(i)] or 1 for i in range(64)] for t in tables]
-    Image.merge("YCbCr", planes).save(out, "JPEG", qtables=natural, subsampling="4:2:2")
+    Image.merge("YCbCr", planes).save(out, "JPEG", qtables=[[v or 1 for v in t] for t in tables], subsampling="4:2:2")
     data, at, parts = out.getvalue(), 2, collections.defaultdict(bytes)
     while data[at + 1] != 0xDA:
         n = int.from_bytes(data[at + 2:at + 4], "big")
@@ -124,9 +131,6 @@ def from_ycbycr(raw, w, h, tables):
     # The hardware's header is 589 bytes, with one table segment of each kind: the firmware overwrites exactly that many.
     return b"\xff\xd8" + b"".join(b"\xff" + bytes((k,)) + struct.pack(">H", len(parts[k]) + 2) + parts[k]
                                    for k in (0xDB, 0xC4, 0xC0)) + data[at:]
-
-
-ZIGZAG = sorted(range(64), key=lambda i: (i // 8 + i % 8, i // 8 if (i // 8 + i % 8) % 2 else i % 8))
 
 
 def resize_ycbycr(raw, size, new):
@@ -139,10 +143,13 @@ def resize_ycbycr(raw, size, new):
     return bytes(out)
 
 
+@functools.lru_cache(2)                                     # playback decodes a photo twice in a row
 def to_ycbycr(jpeg, w, h):
     from io import BytesIO
     from PIL import Image
-    y, cb, cr = Image.open(BytesIO(jpeg)).convert("YCbCr").resize((w, h)).split()
+    im = Image.open(BytesIO(jpeg))
+    im.draft("YCbCr", None)
+    y, cb, cr = im.convert("YCbCr").resize((w, h)).split()
     out = bytearray(2 * w * h)
     out[0::2] = y.tobytes()
     out[1::4] = cb.tobytes()[0::2]
@@ -150,34 +157,37 @@ def to_ycbycr(jpeg, w, h):
     return bytes(out)
 
 
+WORKERS = concurrent.futures.ThreadPoolExecutor(2)
+
+
 class LiveUc:
     """Unicorn that keeps time by the PC's clock. A camera millisecond ends when the emulated processor has had TICK seconds
     to itself; time spent in this script (hardware accesses, pictures) does not count, so a slow PC gives a slow camera
-    and not one that runs out of time. When a millisecond is up, the next hardware access or hook ends the run instead of
-    doing its work; Unicorn then repeats that instruction when the run goes on. In stretches without any, a second thread ends
-    the run. It must not do so while an access is being handled, which would then be carried out twice: busy tells it."""
-    TICK, QUIET, SPEED = 0.001, 0.0003, None
+    and not one that runs out of time.
+
+    How a run ends: calling emu_stop from another thread, or inside an access, leaves the program counter at an older place,
+    and everything since is done twice, hardware commands included. So Unicorn calls stop_switch at the start of every
+    block of code, where the counter is right, and that stops the run once the switch is on."""
+    TICK, SPEED = 0.001, None
 
     def __init__(self, *a):
         if LiveUc.SPEED is None:
             LiveUc.SPEED = 0
             LiveUc.SPEED = calibrate()
         self.uc = Uc(*a)
+        self.switch = None                                  # made at the first run, as the processor type must be set before
         self.cost = [0.0, 0.0, 0.0, 0, 0]                   # seconds running, handling accesses, over time; accesses, runs
         self.due, self.left, self.seen, self.busy, self.going = float("inf"), self.TICK, 0.0, True, True
+        self.lock = threading.Lock()
 
-    def _gate(self, fn, late):
+    def _gate(self, fn):
         clock, cost = time.perf_counter, self.cost
 
         def gated(*a):
-            self.busy = True                                # before looking at the clock, or the watchdog could slip in between
-            t = clock()
+            self.busy = True
+            self.seen = t = clock()
             if t > self.due:
-                self.due = float("inf")
-                self.left = 0
-                self.uc.emu_stop()
-                return late
-            self.seen = t
+                self.switch(True)
             try:
                 return fn(*a)
             finally:
@@ -192,10 +202,10 @@ class LiveUc:
         return getattr(self.uc, name)
 
     def mmio_map(self, base, size, read, read_data, write, write_data):
-        self.uc.mmio_map(base, size, self._gate(read, 0), read_data, self._gate(write, None), write_data)
+        self.uc.mmio_map(base, size, self._gate(read), read_data, self._gate(write), write_data)
 
     def hook_add(self, kind, fn, *a):
-        return self.uc.hook_add(kind, self._gate(fn, None) if kind == UC_HOOK_CODE else fn, *a)
+        return self.uc.hook_add(kind, self._gate(fn) if kind == UC_HOOK_CODE else fn, *a)
 
     def used(self):
         """Processor time used in this millisecond, up to the access being handled."""
@@ -205,24 +215,73 @@ class LiveUc:
         self.left = self.TICK
 
     def emu_start(self, *a):
-        t = time.perf_counter()
-        self.due, self.busy = t + self.left, False
+        if self.switch is None:
+            self.switch = stop_switch(self.uc)
+        with self.lock:
+            self.switch(False)
+            t = time.perf_counter()
+            self.due, self.busy = t + self.left, False
         try:
             self.uc.emu_start(*a)
         finally:
-            self.busy, end = True, time.perf_counter()
-            if self.left:
-                self.left = max(1e-6, self.due - end)
-                self.cost[2] += max(0.0, end - self.due)
-            self.due = float("inf")
+            with self.lock:
+                end = time.perf_counter()
+                self.cost[2] += max(0.0, end - self.due) if self.due else 0
+                self.left, self.due, self.busy = max(1e-6, self.due - end), float("inf"), True
             self.cost[0] += end - t
             self.cost[4] += 1
 
     def watch(self):
+        """In a second thread: ends the millisecond in stretches without any access."""
         while self.going:
-            time.sleep(0.0005)
-            if not self.busy and time.perf_counter() > self.due + self.QUIET:
-                self.uc.emu_stop()
+            time.sleep(max(0.0002, min(0.002, self.due - time.perf_counter())))
+            with self.lock:
+                if not self.busy and time.perf_counter() > self.due:
+                    self.switch(True)
+
+
+def stop_switch(uc):
+    """Makes Unicorn look at a switch at the start of every block, and returns the function that sets it."""
+    from unicorn.unicorn_py3.unicorn import uclib
+    pointer = ctypes.c_void_p
+    add = ctypes.CDLL(uclib._name).uc_hook_add              # with a native function, which the Python wrapper does not offer
+
+    def hook(at):
+        handle = ctypes.c_size_t()
+        if add(uc._uch, ctypes.byref(handle), ctypes.c_int(UC_HOOK_BLOCK), pointer(at), pointer(0), ctypes.c_uint64(1), ctypes.c_uint64(0)):
+            raise RuntimeError("Unicorn refused the block hook")
+        return handle.value
+
+    stop, idle = (ctypes.cast(f, pointer).value for f in (uclib.uc_emu_stop, uclib.uc_arch_supported))
+    if platform.machine().lower() in ("amd64", "x86_64") and sys.maxsize > 1 << 32:
+        flag = ctypes.c_uint32(0)                           # if (flag) uc_emu_stop(uc);  as machine code, 28 bytes
+        code = b"\x48\xb8" + struct.pack("<Q", ctypes.addressof(flag)) + b"\x83\x38\x00\x75\x01\xc3\x48\xb8" + struct.pack("<Q", stop) + b"\xff\xe0"
+        if sys.platform == "win32":
+            alloc = ctypes.windll.kernel32.VirtualAlloc
+            alloc.restype, alloc.argtypes = pointer, (pointer, ctypes.c_size_t, ctypes.c_uint32, ctypes.c_uint32)
+            at, page = alloc(None, 4096, 0x3000, 0x40), None
+        else:
+            import mmap
+            page = mmap.mmap(-1, 4096, prot=mmap.PROT_READ | mmap.PROT_WRITE | mmap.PROT_EXEC)
+            at = ctypes.addressof(ctypes.c_char.from_buffer(page))
+        if at:
+            ctypes.memmove(at, code, len(code))
+            hook(at)
+
+            def switch(on, page=page):
+                flag.value = on
+            return switch
+    # Other processors: a function that does nothing, exchanged for uc_emu_stop inside Unicorn's hook record. With a single
+    # hook Unicorn would build the address into the code, hence the second one.
+    base = hook(idle)
+    hook(idle)
+    for off in range(0, 128, 8):
+        record = ctypes.c_uint64.from_address(base + off)
+        if record.value == idle:
+            def switch(on):
+                record.value = stop if on else idle
+            return switch
+    raise RuntimeError("Unicorn's hook record looks different from what this version knows")
 
 
 def quick_pc(uc):
@@ -259,6 +318,7 @@ def calibrate():
         return 0
 
     uc.ctl_set_cpu_model(A.UC_CPU_ARM_946)
+    switch = stop_switch(uc)                                # kept, as the code it points to must stay
     uc.mem_map(0, 0x2000)
     uc.mem_write(0, bytes.fromhex(code))                    # reads a register, then goes 100 times through memory
     uc.mmio_map(0xF0000000, 0x1000, read, None, lambda *_: None, None)
@@ -267,13 +327,15 @@ def calibrate():
         seen[1], t = 0.0, clock()
         uc.emu_start(8 if n else 0, 0xFFFFFFF0)
         best = max(best, rounds / 1000 / (clock() - t - seen[1]))
+    switch(False)
     LiveUc.TICK = max(0.0003, min(0.01, ENOUGH * REFERENCE / max(1, best)))
     return best
 
 
 class XZ2:
-    def __init__(self, image, period=20000, live=False):
+    def __init__(self, image, period=20000, live=False, kernel=KERNEL, start=0):
         uc = self.uc = (LiveUc if live else Uc)(UC_ARCH_ARM, UC_MODE_ARM)
+        self.soon = False
         self.live = live                                    # about real-time speed, but no two runs are exactly the same
         uc.ctl_set_cpu_model(A.UC_CPU_ARM_946)
         self.at_pc = quick_pc(uc)
@@ -288,7 +350,9 @@ class XZ2:
             uc.mmio_map(base, size, self._read, base, self._write, base)
         self.period, self.next, self.blocks = period, period, 0
         self.reg, self.first, self.repeat, self.guessed = {}, {}, {}, collections.Counter()
-        self.shot = False                                   # shape of the picture being saved, once known
+        self.second, self.second_on = None, False              # the image stabiliser's processor
+        self.panel = bytearray(256)                         # registers of the touch controller
+        self.chips = {0x30: lambda: self.backup, 8: lambda: self.panel}
         self.waits = self.ring_left = self.ring_at = 0
         self.loop = 0, 0                                    # register being read over and over, and how often
         self.ms, self.t0, self.laps = 0, [None] * 6, [0] * 6
@@ -317,7 +381,8 @@ class XZ2:
             0xF0100598: lambda: self.reg.get(0xF0100598, 0) & ~0x3FF0000 | self.line() << 16,
             0xF010059C: lambda: self.line() << 16,
             STATS + 0xF4: lambda: self.reg.get(STATS + 0xC0, 0), STATS + 0xFC: lambda: self.reg.get(STATS + 0xD0, 0)})
-        self.exposed, self.pictures, self.decoded = 0, {}, None
+        self.exposed, self.pictures, self.decoded, self.developed = 0, {}, None, None
+        self.working = []                                   # (picture work in the background, what to do when it is done)
         self.done, self.jobs = {ENGINE: 0, RESIZER: 0}, []  # finished channels; (ms, block) still running
         self.frame_t0, self.frames = 0, 0                   # above: long exposures always read as on their last frame
         self.jpegs, self.copies, self.encoded, self.photos, self.scaled = [], 0, [], [], []
@@ -328,17 +393,19 @@ class XZ2:
         self.pins[5] &= ~(1 << 10)                          # high here means "never sleep"
         self.pending, self.irqs, self.idle, self.swi = 0, collections.Counter(), 0, 0
         self.tasks, self.started, self.fills, self.seen = {}, [], [], {}
-        self.bad, self.why, self.stop_reason, self.pc = None, None, "time limit", 0
+        self.bad, self.why, self.stop_reason, self.pc = None, None, "time limit", start
         if live:
             threading.Thread(target=uc.watch, daemon=True).start()
-            for at in (GET_TIME, DELAY):                    # waiting loops call these: places to stop
-                uc.hook_add(UC_HOOK_CODE, lambda *_: None, None, at, at)
+            # Measured at start-up. A hiccup of the PC there made it 0 loops, and a delay of 0 loops takes 4 billion.
+            uc.hook_add(UC_HOOK_CODE, lambda uc, *_: uc.reg_write(A.UC_ARM_REG_R0, LOOPS), None, *[kernel["store delay loops"]] * 2)
         else:
             uc.hook_add(UC_HOOK_BLOCK, self._block)
         uc.hook_add(UC_HOOK_INTR, self._exception)
         uc.hook_add(UC_HOOK_MEM_UNMAPPED, self._unmapped)
-        for at, fn in ((WFI, self._wfi), (CRE_TSK, self._cre), (STA_TSK, self._sta)):
-            uc.hook_add(UC_HOOK_CODE, fn, None, at, at)
+        self.idle_at = kernel["wait for interrupt"]
+        for name, fn in (("wait for interrupt", self._wfi), ("create task", self._cre), ("start task", self._sta)):
+            if name in kernel:
+                uc.hook_add(UC_HOOK_CODE, fn, None, kernel[name], kernel[name])
 
     def set_date(self, seconds, chip=None):
         """Before the start: what the clock chip reads. seconds since 1970, local time; chip: its earlier contents."""
@@ -436,7 +503,7 @@ class XZ2:
             return (t % 128 << 16 | min(t, 0xFF)) & mask
         if a == I2C + 0xC and self.i2c == "read":
             self.i2c_at = (self.i2c_at + 1) % 256
-            return self.backup[self.i2c_at - 1] if self.i2c_chip == 0x30 else 0
+            return self.chips[self.i2c_chip]()[self.i2c_at - 1] if self.i2c_chip in self.chips else 0
         if a == CLOCK + 4:
             return int(self.clock + self.ms / 1000) & mask
         if INPUTS <= a < INPUTS + 0x400:                    # buttons, clock and power inputs: hold still
@@ -486,8 +553,15 @@ class XZ2:
             self.jobs.append((self.ms + 2, ENGINE))
         elif a == ENGINE + 0x20 and v or a == JPEG + 0x10 and v and self.reg.get(JPEG + 0x14):
             # software trigger, or the decoder told to go on: the resizer takes the next band of lines
-            self.jobs += [(self.ms + 1, ENGINE), (self.ms + 1, RESIZER)]
+            if self.live:                                   # hundreds of bands per picture: do not wait for the next millisecond
+                self.jobs += [(self.ms, ENGINE), (self.ms, RESIZER)]
+                self.soon = True
+                self.uc.switch(True)
+            else:
+                self.jobs += [(self.ms + 1, ENGINE), (self.ms + 1, RESIZER)]
         elif RESIZER <= a < RESIZER + 0x10 and v:
+            self.reg[a] = v
+            self.band()
             self.done[RESIZER] = 0
             self.jobs.append((self.ms + 2, RESIZER))
         elif a == I2C + 4 and v & 0x20:             # start: the byte waiting in +0xC is the address
@@ -497,8 +571,8 @@ class XZ2:
         elif a == I2C + 0xC and self.i2c == "register":
             self.i2c, self.i2c_at = "write", v & 0xFF
         elif a == I2C + 0xC and self.i2c == "write":
-            if self.i2c_chip == 0x30:
-                self.backup[self.i2c_at] = v & 0xFF
+            if self.i2c_chip in self.chips:
+                self.chips[self.i2c_chip]()[self.i2c_at] = v & 0xFF
             self.i2c_at = (self.i2c_at + 1) % 256
         elif a == CLOCK + 0xC and v & 3 == 3:       # set the clock to the value in +0
             self.clock = self.reg.get(CLOCK, 0) - self.ms / 1000
@@ -540,6 +614,8 @@ class XZ2:
             if self.reg.get(RESIZER + 0x20, 0) >> 4 * k & 1:
                 src = self.reg.get(RESIZER + 0x140 + 0x200 * (k + 1), 0) * 4 % RAM
                 pic = self.near(src)
+                if self.cut_out(RESIZER + 0x200 * (k + 1), src, pic):
+                    return
                 if pic:
                     break
         else:
@@ -550,7 +626,8 @@ class XZ2:
                 dst, h, pitch = self.reg.get(b + 0x80, 0) * 4 % RAM, self.reg.get(b + 0x10, 0) & 0x1FFF, self.reg.get(b + 0x14, 0) * 4
                 if not dst or not h or not pitch or dst + h * pitch > RAM + pitch:
                     continue
-                if any(0 <= dst - to < pitch for to in pic["to"]):              # a later column of the same picture
+                later = self.reg.get(RESIZER + 0x200 * (k + 1) + 0x50, 0) > 0x100       # starts in the middle of the lines
+                if later or any(0 <= dst - to < pitch for to in pic["to"]):             # a later column of the same picture
                     continue
                 pic["to"].append(dst)
                 size = min(pitch // 2, round(h * pic["size"][0] / pic["size"][1] / 16) * 16), h
@@ -560,6 +637,35 @@ class XZ2:
                 for y in range(h):
                     ctypes.memmove(self.host + dst + y * pitch, out[y * size[0] * 2:(y + 1) * size[0] * 2], size[0] * 2)
                 self.picture(dst, size, out)
+
+    def cut_out(self, R, src, pic):
+        """Playback zoom: a piece of a picture in RAM, enlarged or reduced by the scaler's two factors (0x2000 = 1)."""
+        reg = self.reg.get
+        fx, fy = (reg(SCALER + i, 0) / 0x2000 for i in (0x100, 0x104))
+        at = min((a for a, p in self.pictures.items() if a <= src < a + p["size"][0] * p["size"][1] * 2
+                  and p["size"][0] * 2 == reg(R + 0x14, 0) * 4), default=None)              # the lowest: right tiles are listed too
+        if at is None or reg(R + 0xC, 0) & 0x700000 or not (0.05 < fx < 8 and 0.05 < fy < 8):       # or columns halved: a whole picture
+            return False
+        (w, h), pitch, mask = self.pictures[at]["size"], reg(R + 0x14, 0) * 4, reg(ENGINE + 0x10, 0)
+        for n in range(8):
+            b = ENGINE + 0x100 * (n + 1)
+            dst, oh, step = reg(b + 0x80, 0) * 4 % RAM, reg(b + 0x10, 0) & 0x1FFF, reg(b + 0x14, 0) * 4
+            if mask >> 4 * n & 1 and dst and oh > 15 and step > 31 and dst + oh * step <= RAM and pitch == w * 2 and oh * fy < h * 0.9:
+                import numpy as np
+                from xz2_image import resize
+                y, x = divmod(src - at, pitch)
+                x = x // 4 * 2 + max(0, reg(R + 0x50, 0) - 1)
+                ow = min(step // 2, reg(SCALER + 8, 0) & 0xFFFF) // 2 * 2
+                box = min(x, w - ow * fx), min(y, h - oh * fy)
+                if min(box) < 0 or at + h * pitch > RAM:
+                    return False
+                x0, y0 = int(box[0]) // 2 * 2, int(box[1])
+                data = np.frombuffer(self.ram, np.uint8)[at:at + h * pitch].reshape(h, pitch)[y0:y0 + int(oh * fy) + 2, x0 * 2:(x0 + int(ow * fx) + 4) * 2].copy()
+                out = resize(data, ow, oh, (box[0] - x0, box[1] - y0, box[0] - x0 + ow * fx, box[1] - y0 + oh * fy))
+                np.lib.stride_tricks.as_strided(np.frombuffer(self.ram, np.uint8)[dst:], (oh, ow * 2), (step, 1))[:] = out
+                self.scaled.append((self.ms, hex(dst), (ow, oh)))
+                return True
+        return False
 
     def near(self, src):
         """The known picture at an address; filters start reading a few lines early."""
@@ -571,25 +677,51 @@ class XZ2:
         self.pictures[at] = {"size": size, "pixels": pixels, "to": []}
         self.scaled.append((self.ms, hex(at), size))
 
+    def band(self):
+        """The resizer is told to start: override to follow what it does with a photo being developed."""
+
+    def background(self, work, then):
+        """Picture work that takes this PC longer than the camera. In live mode the camera goes on meanwhile."""
+        if self.live:
+            self.working.append((WORKERS.submit(work), then))
+        else:
+            then(work())
+
+    def lines(self, at, w, h, pitch):
+        return b"".join(ctypes.string_at(self.host + at + y * pitch, w) for y in range(h)) if w != pitch else ctypes.string_at(self.host + at, w * h)
+
     def _encode(self):
         """Hardware JPEG encoder: Y Cb Y Cr pixels in, a complete file out, its length in three byte registers."""
         src, dst = (self.reg.get(JPEG + 4 * i, 0) * 4 % RAM for i in (0, 1))
         w, h, pitch = (self.reg.get(JPEG + i, 0) for i in (0x20, 0x24, 0x40))
-        tables = [[b for i in range(16) for b in struct.pack(">I", self.reg.get(CODEC + t + 4 * i, 0))] for t in (0x100, 0x140)]
-        note, data = {"ms": self.ms, "src": hex(src), "dst": hex(dst), "size": f"{w}x{h}", "bytes": 0}, b""
+        tables = [[b for i in range(16) for b in struct.pack("<I", self.reg.get(CODEC + t + 4 * i, 0))] for t in (0x100, 0x140)]
+        note = {"ms": self.ms, "src": hex(src), "dst": hex(dst), "size": f"{w}x{h}", "bytes": 0}
         self.encoded.append(note)
-        try:
-            data = from_ycbycr(b"".join(ctypes.string_at(self.host + src + y * pitch * 4, w * 2) for y in range(h)), w, h, tables)
+
+        def work():
+            try:
+                return from_ycbycr(raw, w, h, tables)
+            except Exception as e:
+                note["why"] = str(e)
+                return b""
+
+        def then(data):
             ctypes.memmove(self.host + dst, data, len(data))
             note["bytes"] = len(data)
-            if h > 8:                                       # 8-line strips are only size estimates
+            if h > 8 and data:                              # 8-line strips are only size estimates
                 self.on_encoded(data, w, h)
-        except Exception as e:
-            note["why"] = str(e)
-        for i, shift in enumerate((16, 8, 0)):
-            self.reg[CODEC + 0x2C + 4 * i] = len(data) >> shift & 0xFF
-        self.reg[JPEG + 0xA0], self.reg[JPEG + 0xB0] = 1, 0
-        self.pending |= 1 << JPEG_IRQ
+            for i, shift in enumerate((16, 8, 0)):
+                self.reg[CODEC + 0x2C + 4 * i] = len(data) >> shift & 0xFF
+            self.reg[JPEG + 0xA0], self.reg[JPEG + 0xB0] = 1, 0
+            self.pending |= 1 << JPEG_IRQ
+
+        raw = self.lines(src, w * 2, h, pitch * 4)
+        self.reg[JPEG + 0xA0], self.reg[JPEG + 0xB0] = 0, 1  # busy
+        self.pending &= ~(1 << JPEG_IRQ)
+        if h > 8:
+            self.background(work, then)
+        else:
+            then(work())
 
     def on_encoded(self, data, w, h):
         self.photos.append((w, h, data))
@@ -599,20 +731,31 @@ class XZ2:
         dst, src = (self.reg.get(JPEG + 4 * i, 0) * 4 % RAM for i in (0, 1))
         w, h, pitch = (self.reg.get(JPEG + i, 0) for i in (0x20, 0x24, 0x40))
         note = {"ms": self.ms, "src": hex(src), "dst": hex(dst), "size": f"{w}x{h}", "ok": False}
+        self.developed = None                               # the resizer works for playback from here on
         self.jpegs.append(note)
-        try:
-            data = ctypes.string_at(self.host + src, min(RAM - src, 4 << 20))
-            self.on_jpeg(data[:data.find(b"\xff\xd9") + 2])
-            line = to_ycbycr(data, w, h)
-            self.picture(dst, (w, h), line)
-            self.decoded = self.ms
-            if dst + h * pitch * 4 <= RAM:                  # otherwise a ring of lines, read by the resizer as it goes
-                for y in range(h):
-                    ctypes.memmove(self.host + dst + y * pitch * 4, line[y * w * 2:(y + 1) * w * 2], w * 2)
-            note["ok"] = True
-        except Exception as e:
-            note["why"] = str(e)
-        self.pending |= 1 << JPEG_IRQ
+        data = ctypes.string_at(self.host + src, min(RAM - src, 6 << 20))
+
+        def work():
+            try:
+                return to_ycbycr(data, w, h)
+            except Exception as e:
+                note["why"] = str(e)
+
+        def then(line):
+            if line:
+                self.on_jpeg(data[:data.find(b"\xff\xd9") + 2])
+                self.picture(dst, (w, h), line)
+                self.decoded = self.ms
+                if dst + h * pitch * 4 <= RAM:              # otherwise a ring of lines, read by the resizer as it goes
+                    for y in range(h):
+                        ctypes.memmove(self.host + dst + y * pitch * 4, line[y * w * 2:(y + 1) * w * 2], w * 2)
+                note["ok"] = True
+            self.reg[JPEG + 0xB0] = 0
+            self.pending |= 1 << JPEG_IRQ
+
+        self.reg[JPEG + 0xB0] = 1
+        self.pending &= ~(1 << JPEG_IRQ)
+        self.background(work, then)
 
     def every_ms(self):
         """Override to model hardware that runs on its own clock."""
@@ -657,6 +800,18 @@ class XZ2:
         self.uc.reg_write(A.UC_ARM_REG_LR, ret)
         return vector
 
+    def finish_jobs(self):
+        for j in [j for j in self.jobs if j[0] <= self.ms]:
+            self.jobs.remove(j)
+            self.finish(j[1])
+
+    def interrupt(self, pc):
+        n = self.active()
+        if n == NO_IRQ or self.uc.reg_read(A.UC_ARM_REG_CPSR) & 0x80:
+            return pc
+        self.irqs[n] += 1
+        return self._enter(0x12, 0x18, pc + 4)
+
     def run(self, seconds, max_blocks=0, until_ms=float("inf")):
         t, uc, pc = time.time(), self.uc, self.pc
         while time.time() - t < seconds and self.ms < until_ms and not (max_blocks and self.blocks >= max_blocks):
@@ -679,16 +834,22 @@ class XZ2:
             if self.why == ("exception", 2):
                 self.swi += 1
                 pc = self._enter(0x13, 0x08, pc)
-            elif self.live and self.why is None and uc.left > uc.TICK / 10:
-                continue                                    # a late stop meant for the run before
             elif self.why in ("tick", "wfi") or self.live and self.why is None:
+                if self.why == "wfi":
+                    pc = self.idle_at + 4
+                if self.soon:                               # not the end of the millisecond, only an interrupt
+                    self.soon = False
+                    self.finish_jobs()
+                    pc = self.interrupt(pc)
+                    continue
                 if self.live:
                     uc.new_tick()
-                if self.why == "wfi":
-                    pc = WFI + 4
                 self.pending |= 1 << TICK_IRQ
                 self.ms += 1
                 self.waits = 0
+                while self.working and self.working[0][0].done():
+                    work, then = self.working.pop(0)
+                    then(work.result())
                 for n in range(1, 6):
                     if self.timer(n)[1] > self.laps[n]:
                         self.pending |= 1 << TICK_IRQ + n
@@ -699,14 +860,9 @@ class XZ2:
                 self.next = self.blocks + self.period
                 if self.ms * INPUT_CLOCK // 128000 != (self.ms - 1) * INPUT_CLOCK // 128000:
                     self.reg[INPUTS + 0x304] = self.reg.get(INPUTS + 0x304, 0) | 1      # input clock wrapped
-                for j in [j for j in self.jobs if j[0] <= self.ms]:
-                    self.jobs.remove(j)
-                    self.finish(j[1])
+                self.finish_jobs()
                 self.every_ms()
-                n = self.active()
-                if n != NO_IRQ and not uc.reg_read(A.UC_ARM_REG_CPSR) & 0x80:
-                    self.irqs[n] += 1
-                    pc = self._enter(0x12, 0x18, pc + 4)
+                pc = self.interrupt(pc)
             else:
                 self.stop_reason = f"stopped at 0x{pc:08X}: {self.why}"
                 break
@@ -1142,7 +1298,9 @@ class LabCamera(Camera):
     def __init__(self, *a, lens=True, card=None, sensor=True, **k):
         super().__init__(*a, **k)
         self.standins, self.frames, self.sensor, self.keys = collections.Counter(), 0, sensor, []
-        self.frame_ms, self.exposure, self.wheel = 0, False, 0
+        self.frame_ms, self.wheel = 0, 0
+        self.raw_at = self.raw_first = self.tile = self.developed = self.last_band = None      # the photo being developed
+        self.raw_column, self.bases, self.small = 0, {}, (None, None)
         self.zoom_at, self.focus_at, self.focus_seen = 427, 60, 0               # parked, as after a normal power-off
         if lens:
             self.uc.hook_add(UC_HOOK_CODE, self._focus_sensor, None, 0xEC340, 0xEC340)
@@ -1209,8 +1367,21 @@ class LabCamera(Camera):
             self.reg[a] = self.reg.get(a, 0) & ~v
         else:
             super()._write(uc, off, size, v, base)
-            if a == DDC:
+            if a == 0xF0000814:                             # bit 2: the second processor runs
+                self.second, self.second_on = None, bool(v & 4)
+            elif a == DDC:
                 self.tv.wire(v >> 4 & 1, v >> 5 & 1)
+
+    def touch(self, x=None, y=None):
+        """A finger on the screen at x 0-639, y 0-479 (again, for a new place, while it moves), or none.
+        The controller is a Cypress TrueTouch, registers as in Linux's cyttsp driver: 2 touches, 3-6 position.
+        It sits upside down in the camera, with 13 and 15 points of margin."""
+        on = x is not None
+        if on:
+            self.panel[3:7] = struct.pack(">HH", 652 - max(0, min(639, int(x))), 494 - max(0, min(479, int(y))))
+        self.panel[2] = int(on)
+        self.panel[8] = 0x10 if on else 0
+        self.pending |= 1 << TOUCH_IRQ
 
     def mode(self, position):
         """Mode dial, 0 to 9: a resistor ladder on analogue channel 0."""
@@ -1247,8 +1418,15 @@ class LabCamera(Camera):
             self._ring_edge(up)
         if self.lens:
             self._barrel()
+        if self.panel[2] and self.ms % 20 == 0:             # reports as long as something touches it
+            self.pending |= 1 << TOUCH_IRQ
         self._audio()
         self.usb.tick()
+        if self.second_on:
+            if self.second is None:
+                from xz2_stabiliser import Stabiliser
+                self.second = Stabiliser(self)
+            self.second.every_ms(self.ms)
         if not self.sensor:
             return
         self.frame_ms += 1
@@ -1354,45 +1532,134 @@ class LabCamera(Camera):
         if dst and dst + len(frame) <= RAM:
             ctypes.memmove(self.host + dst, frame, len(frame))
 
-    def _encode(self):
-        """The firmware crops the developed 4:3 picture for the other formats, which _scale does not follow (the review screen
-        after such a shot is scrambled). What it saves is put right here: the first large picture gives the shape."""
-        src, w, h, pitch = (self.reg.get(JPEG + i, 0) for i in (0, 0x20, 0x24, 0x40))
-        at, step = src * 4 % RAM, pitch * 4
-        if self.shot and h == 8 and w in (2976, 3936):      # 1:1 and 3:2: strips from which the compression is chosen
-            line = photograph(self.PICTURE, w // 2, w)[w * w:w * w + w * 2] if self.PICTURE else chart(w // 2, 8, 0)[:w * 2]
-            for y in range(h):
-                ctypes.memmove(self.host + at + y * step, line, w * 2)
-        if self.shot and h > 8 and w >= 64 and at + h * step <= RAM:
-            shape = self.shot = w / h if h > 480 else self.shot
-            if isinstance(shape, float) and abs(shape - 4 / 3) > 0.02:
-                iw, ih = (w, h) if h > 480 else (w, round(w / shape / 2) * 2) if shape > w / h else (round(h * shape / 4) * 4, h)
-                out = photograph(self.PICTURE, iw // 2, ih) if self.PICTURE else chart(iw // 2, ih, 0)
-                x0, y0 = (w - iw) // 4 * 4, (h - ih) // 2
-                for y in range(h):
-                    line = b"\x10\x80" * w
-                    if y0 <= y < y0 + ih:
-                        line = line[:x0] + out[(y - y0) * iw * 2:(y - y0 + 1) * iw * 2] + line[x0 + iw * 2:]
-                    ctypes.memmove(self.host + at + y * step, line, w * 2)
-        super()._encode()
+    # taking a photo
+    def prepare(self):
+        """Have the raw frame of the present scene ready before the shutter is pressed."""
+        if self.live and self.sensor:
+            WORKERS.submit(image().developed_frame, *scene(self.PICTURE))
 
     def _scale(self):
-        """There is no raw data to develop, so a full-size test chart appears where the developed picture belongs.
-        Everything after that point (preview, review screen, thumbnail, files) is made from it."""
-        if self.reg.get(ENGINE + 0x10, 0) == 1:             # the sensor's raw frame has been stored
-            self.pictures, self.exposure, self.shot = {}, self.sensor, self.sensor
-        elif self.exposure and self.reg.get(RESIZER + 0x20, 0) == 0x10:
-            at, h, w = self.reg.get(RESIZER + 0x540, 0) * 4 % RAM, self.reg.get(RESIZER + 0x410, 0), self.reg.get(RESIZER + 0x414, 0) * 2
-            h = (h - 5) // 16 * 16
-            if self.pictures:                               # the preview: same shape as the full picture
-                pw, ph = next(iter(self.pictures.values()))["size"]
-                h = w * ph // pw
-            if not self.near(at) and w >= 320 and h >= 240 and at + w * h * 2 <= RAM:
-                out = photograph(self.PICTURE, w // 2, h) if self.PICTURE else chart(w // 2, h, 0)
-                ctypes.memmove(self.host + at, out, len(out))
-                self.picture(at, (w, h), out)
-                self.decoded = self.ms + 700                # time for the review screen and thumbnail to be made
+        if self.reg.get(ENGINE + 0x10, 0) == 1:             # the image processor stores the sensor's raw frame
+            b = ENGINE + 0x100
+            at, h, pitch = self.reg.get(b + 0x80, 0) * 4 % RAM, self.reg.get(b + 0x10, 0) & 0x1FFF, self.reg.get(b + 0x14, 0) * 4
+            self.pictures, self.last_band, self.raw_at, self.tile = {}, None, None, None
+            if self.sensor and (h, pitch) == (image().RAW_H, RAW_LINE) and at + h * pitch <= RAM:
+                raw = image().sensor_frame(*scene(self.PICTURE))
+                ctypes.memmove(self.host + at, raw.ctypes.data, raw.nbytes)
+            return
         super()._scale()
+
+    def raw_tile(self, at):
+        """The resizer starts to read raw data. The first tile is in the top corner: column 0, or 1776 if it has a margin on the left."""
+        import numpy as np
+        if self.raw_at is not None and 0 <= at - self.raw_at < RAW_LINE * image().RAW_H and at != self.raw_first:
+            self.raw_column = (at - self.raw_at) % RAW_LINE
+            return
+        self.raw_column = 1776 * 3 // 2 if self.reg.get(RESIZER + 0x250, 0) > 1 else 0
+        self.raw_at, self.raw_first = at - self.raw_column, at
+        self.bases, self.last_band = {}, None
+        raw, own = np.frombuffer(self.ram, np.uint8)[self.raw_at:self.raw_at + RAW_LINE * image().RAW_H], scene(self.PICTURE)
+        if np.array_equal(raw[::4093], image().sensor_frame(*own).reshape(-1)[::4093]):
+            self.developed = WORKERS.submit(image().developed_frame, *own)
+        else:                                               # not from the sensor just now: a RAW file being edited
+            self.developed = WORKERS.submit(image().develop, raw.copy().reshape(-1, RAW_LINE))
+
+    def band(self):
+        """One step of the resizer, told apart by its settings. Raw data is developed in overlapping tiles by way of a ring
+        buffer; here the whole frame is developed at once and each step gets its part of that. The rest (crop for the other
+        picture formats, review screen, thumbnail) works on memory, as the camera does. Up to two sizes come out at a time."""
+        import numpy as np
+        R, reg = RESIZER + 0x400, self.reg.get
+        mask, first = reg(ENGINE + 0x10, 0), reg(RESIZER + 0x340, 0) * 4 % RAM
+        if reg(RESIZER + 0x20, 0) & 1 and mask & 0x1000 and reg(RESIZER + 0x344, 0) - reg(RESIZER + 0x340, 0) == RAW_LINE // 4:
+            self.raw_tile(first) if self.tile != first or not reg(RESIZER + 0x20, 0) & 0x10 else None
+            self.tile = first
+        if self.developed is None or not reg(RESIZER + 0x20, 0) & 0x10:
+            return
+        if self.pictures and self.near(reg(R + 0x140, 0) * 4 % RAM):       # playback: see _scale
+            return
+        src, pitch = reg(R + 0x140, 0) * 4 % RAM, reg(R + 0x14, 0) * 4
+        sizes = [(v & 0xFFFF, v >> 16) for v in (reg(SCALER + 8, 0), reg(SCALER + 0xC, 0))]
+        if reg(SCALER + 0xF8, 0) >> 9 & 1:                  # a third one, made from the first
+            sizes.append((reg(SCALER + 0x1F0, 0) & 0xFFFF, reg(SCALER + 0x1F0, 0) >> 16))
+        out, ring = [], [reg(R + i, 0) * 4 % RAM for i in (0x34, 0x38)]
+        for n in range(2, 8):
+            if mask >> 4 * n & 1:
+                b = ENGINE + 0x100 * (n + 1)
+                at, h, step = reg(b + 0x80, 0) * 4 % RAM, reg(b + 0x10, 0) & 0x1FFF, reg(b + 0x14, 0) * 4
+                fits = [v for v in sizes if 0 < v[0] * 2 <= step]
+                if at and h and step and fits and not ring[0] <= at < ring[1]:                  # the ring buffer itself is not filled
+                    out.append((at, min(fits, key=lambda v: abs(v[1] - h))[0] // 2 * 2, h, step))
+        this = src, pitch, tuple(out), tuple(sizes)
+        if this == self.last_band or not out:
+            return
+        self.last_band = this
+        ram = np.frombuffer(self.ram, np.uint8)
+
+        def put(at, w, h, step, data):
+            h = min(h, data.shape[0], (RAM - at) // step)
+            np.lib.stride_tricks.as_strided(ram[at:], (h, w * 2), (step, 1))[:] = data[:h]
+
+        if ring[0] <= src < ring[1]:            # from the ring buffer: a tile of the developed picture
+            full = self.developed.result()
+            W, H = image().W, image().H
+            left = 1908 if self.raw_column else 0           # right tiles start there
+            for at, w, h, step in out:
+                fw, fh = step // 2, round(step / 2 * H / W)
+                base = self.bases.get(step)
+                if base is None or not 0 <= at - base < step * fh:
+                    base = self.bases[step] = round((at - left * fw / W * 2) / 0x100) * 0x100       # first tile, first line
+                y, x = divmod(at - base, step)
+                whole = self.sized(full, fw, fh)
+                w = min(w, fw - x // 2)
+                put(at, w, h, step, whole[y:y + h, x // 4 * 4:x // 4 * 4 + w * 2])
+            return
+        self.raw_at = self.tile = None                      # all tiles are done
+        if not reg(SCALER - 0xA000 + 0x34, 0) & 0x1111:     # the scaler is not in use: a noise filter, back into the same place
+            return
+        w, h = reg(R, 0) * (2 if reg(R + 0xC, 0) & 0x700000 else 1), reg(R + 0x10, 0) + 1       # columns, perhaps halved on reading
+        skip = max(0, reg(R + 0x50, 0) - 1)                 # columns before the first one wanted
+        if not 0 < w * 2 <= pitch or src + h * pitch > RAM:
+            return
+        data = np.lib.stride_tricks.as_strided(ram[src:], (h, w * 2), (pitch, 1))
+        if len(out) == 1 and abs(out[0][0] - src) <= 8 * pitch and out[0][3] == pitch:
+            return                                          # another filter
+        data = data.copy()
+        for at, ow, oh, step in out:
+            f = (w - skip) / ow
+            f = 1 if abs(f - 1) < 0.01 else f
+            put(at, ow, oh, step, image().resize(data, ow, min(oh, int(h / f)), (skip, 0, min(w, skip + ow * f), min(h, oh * f))))
+            self.scaled.append((self.ms, hex(at), (ow, oh)))
+
+    def sized(self, full, w, h):
+        if full.shape == (h, w * 2):
+            return full
+        if self.small[0] != (id(full), w, h):
+            self.small = (id(full), w, h), image().resize(full, w, h)
+        return self.small[1]
+
+
+RAW_LINE = 5976                                             # bytes
+
+
+def image():
+    import xz2_image
+    return xz2_image
+
+
+@functools.lru_cache(4)
+def scene(path):
+    """A scene for the sensor: its name, and a function giving it as an image."""
+    def picture():
+        from PIL import Image, ImageOps
+        if path:
+            with Image.open(path) as im:
+                return ImageOps.exif_transpose(im).convert("RGB")
+        w, h = 1992, 1494
+        d = chart(w // 2, h, None)
+        y, cb, cr = (Image.frombytes("L", wh, d[i::step]).resize((w, h)) for wh, i, step in (((w, h), 0, 2), ((w // 2, h), 1, 4), ((w // 2, h), 3, 4)))
+        return Image.merge("YCbCr", (y, cb, cr)).convert("RGB")
+    return path, picture
 
 
 @functools.lru_cache(4)
@@ -1412,6 +1679,8 @@ def chart(n, h, shift):
             b"\x54\xb8\x54\xc6", b"\x41\x64\x41\xd4", b"\x23\xd4\x23\x72")
     top = b"".join(bars[i * 7 // n] for i in range(n))
     low = b"".join(bytes((y := 16 + i * 219 // n, 128, y, 128)) for i in range(n))
+    if shift is None:                                       # without the marker
+        return top * (h * 2 // 3) + low * (h - h * 2 // 3)
     x, mark = shift % (n - 8) * 4, b"\xeb\x80\xeb\x80" * 8
     rows, cut = [t[:x] + mark + t[x + 32:] for t in (top, low)], h * 2 // 3
     return rows[0] * cut + rows[1] * (h - cut)

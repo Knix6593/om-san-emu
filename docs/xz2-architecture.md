@@ -50,8 +50,21 @@ Release code = press code - 0x40.
 5. The firmware writes its own headers over the encoder's 589-byte header, adds EXIF and saves
    DCIM/100OLYMP/P1010001.JPG.
 
+**Raw frame.** 5976 bytes per line. Two pixels in three bytes, big-endian, with the four bytes of each 32-bit word swapped.
+RGGB, black 200, white 4095, 8 columns and 10 lines of margin. An ORF is 19,320,944 bytes with this data at 0x168800 and a
+3200 x 2400 JPEG in front. LibRaw opens the emulated files as an XZ-2.
+
+**Development.** Four overlapping tiles, the right one first. The resizer's first channel reads two raw lines at a time
+(+0x340 and +0x344). Its register +0x250 is the margin: 5 for the right tile, which starts at raw column 1776 and lands at
+picture column 1908, and 1 for the left. The result passes through a ring buffer of lines (+0x434/+0x438) to the picture.
+
+**Scaler, 0xF011A000.** +8/+C two output sizes (lines << 16 | columns); +0x100/+0x104 and +0x108/+0x10C factors, 0x2000 = 1;
++0x80 to +0x8C phases; +0x1F0 a third size, used when bit 9 of +0xF8 is set. 0xF0110034 & 0x1111 = scaler in use, otherwise a
+noise filter in place. Resizer +0x40C & 0x700000 = columns halved while reading.
+
 In playback the decoder writes a ring of lines and the resizer follows in bands (JPEG +0x10 pulse and image processor
 +0x20 = next band) to 1984 x 1488, then 640 x 480 placed 40 pixels in on a 720 x 480 frame.
+Playback zoom cuts its piece from that 1984 x 1488 copy: resizer source address, +0x450 first column, and the scaler's factors.
 
 ## Imaging blocks
 - **0xF0100000 sensor timing.** +4 low 14 bits clocks per line - 1; +0x20 high 13 bits lines - 1; +0x48 exposure start
@@ -68,7 +81,7 @@ In playback the decoder writes a ring of lines and the resizer follows in bands 
 - **JPEG.** DMA side 0xF01B0000: +0/+4 address / 4 (destination and source when decoding, the other way round when
   encoding), +0x10 "go on" pulse, +0x14 linked to resizer, +0x20/24 size, +0x40 pitch, +0xA0 = 1 done, +0xB0 bit 0 busy,
   interrupt 30. Core 0xE0800000: +0 mode (bit 3 decode, 1 = 4:2:2), +4 command (1 start, 0x80 reset), +0x1C-28 size as
-  bytes, +0x2C/30/34 output length, +0x40 error, +0x100/+0x140 quantisation tables, +0x200/+0x300 Huffman tables.
+  bytes, +0x2C/30/34 output length, +0x40 error, +0x100/+0x140 quantisation tables (row by row, low byte first), +0x200/+0x300 Huffman tables.
   Resembles the Renesas SuperH JPU (unconfirmed).
 
 ## Lens
@@ -152,11 +165,30 @@ In playback the decoder writes a ring of lines and the resizer follows in bands 
   swaps panel and viewfinder, flag 0x6FE31DB6. The picture goes through a transmitter at 0x72 with Analog Devices
   ADV75xx-style registers. No other accessory was tested.
 
+## Touch screen
+A Cypress TrueTouch controller (register layout as in Linux's cyttsp driver) at 8-bit I2C address 8 on 0xE1100000: +2 number of
+touches, +3 X and +5 Y (big-endian), +8 finger number. Interrupt pin 4.10, interrupt 18, semaphore 0x75. The driver
+(0x686D04 to 0x688300) subtracts 13 and 15 and then mirrors both axes on 640 x 480: the panel is mounted upside down.
+
+## Second processor (image stabiliser)
+- An ARM of its own. Program: 13,856 bytes at 0x9E1D24 in the main program, linked at 0, copied to 0x90000000 (0x64FBBC) and
+  started with bit 2 of 0xF0000814 (0x64FC00).
+- **Mailbox** 0x18000000: 16 words; +0x300 state 0x8000 writing, 0x4000 sent, 0xFFFF free; interrupt 93 on the main side,
+  source 0x5E on its own, whose interrupt controller is at 0xE1E00200.
+- **Loop** at 0x5B0: 0xA00E07F8 bit 5 = first axis (0x814, 0x1790), bit 7 = second axis (0x1998, 0x2918). Each round reads the
+  gyro sensor over SPI (0xE1E02400, commands 0x78 and 0x7C, answer 0x53 = good), checks amplitude, zero crossings and panning,
+  and sets the filter unit 0xA00E8000 (gyro values go to +0x200 and +0x300). All its arithmetic is software floating point.
+- **From the main processor:** 0xA00D0004 (bit 5 no rounds, bit 6 fixed settings, bit 4 set on half-press), 0xA0030008 focal length in pixels as a float, 0xA0091008 mode
+  bits. **Back:** 0xA0091014 = address of its log, 0xA0070014 to 0xA0070020.
+- The rate of the two flags is not known; the emulator uses 1 kHz each.
+
 ## Interrupts identified
 
 | Number | Source |
 |---|---|
-| 1, 2, 16-19 | pulse motors; 17 also the zoom encoder |
+| 1, 2, 16, 19 | pulse motors |
+| 17 | zoom encoder |
+| 18 | touch screen |
 | 3, 23 | sensor frame |
 | 4-9 | timers |
 | 24-26 | display |
@@ -170,9 +202,8 @@ In playback the decoder writes a ring of lines and the resizer follows in bands 
 | 126 | HDMI |
 
 ## Not understood or not modelled
-Movie encoder (REC shows, nothing is saved), raw development registers (0xF0110000), HDMI copy protection, MTP and
-printing, USB writes, aperture position sensor, wireless flash, touch screen, the image stabiliser (it has a processor of
-its own), switch bit 9. In the emulator REC does not stop once started. After
+Movie encoder (REC shows, nothing is saved), most of the raw development registers (0xF0110000), HDMI copy protection, MTP and
+printing, USB writes, aperture position sensor, wireless flash, the stabiliser's filter unit, switch bit 9. In the emulator REC does not stop once started. After
 power-off the emulated lens stops at 473 instead of 427; not investigated.
 
 ## Waits found through slow spots (2026-12-25)
@@ -180,4 +211,7 @@ power-off the emulated lens stops at 473 instead of 427; not investigated.
 - 0xF011F130 bit 0: done, for the block at 0xF011F000 next to raw development (0x6706CC).
 - 0xF0100588: with a long exposure, live view waits here for its last frame (0x1AC1F4).
 - 0xF0100020 and 0xF0100004 give the frame time (0xC0E4C). A wrong value there makes live view choose exposures of many frames.
-- For 16:9, 3:2 and 1:1 a full 4:3 picture is developed and then cropped in place. The emulator does not follow that yet: saved files are right, the review screen is not.
+- For 16:9, 3:2 and 1:1 a full 4:3 picture is developed and then cropped in place. The emulator follows that since 0.6.
+- **0x1490 to 0x1520: the firmware measures its delay loop** with a timer. If the clock jumps there, the result can be 0 loops per
+  microsecond, and the next short delay counts through 2^32. The emulator's live mode sets the value a steady clock gives.
+- 0xE1200000 is an ARM PL011 serial port to the external flash on the hot shoe; 0xE1140000 a second I2C bus with a display part.

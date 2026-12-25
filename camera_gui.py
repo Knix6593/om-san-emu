@@ -29,7 +29,7 @@ import zipfile
 
 import xz2_boot as x
 
-VERSION = "0.5"
+VERSION = "0.6"
 SOURCE = "https://github.com/Knix6593/om-san-emu"
 HERE = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))        # inside the .exe, or this folder
 HOME = os.path.join(os.path.expanduser("~"), ".om-san-emu")
@@ -199,7 +199,7 @@ class Runner:
         self.power_on()
         self.tell("pc", x.LiveUc.SPEED / x.REFERENCE)
         for what, *a in waiting:
-            if what not in ("button", "shutter", "turn", "ring", "battery"):
+            if what not in ("button", "shutter", "turn", "ring", "battery", "touch"):
                 self.command(what, *a)
 
     def camera(self):
@@ -261,6 +261,7 @@ class Runner:
 
     def scene(self):
         self.m.SCENE, self.m.FOCUS_AT, self.m.PICTURE = self.light, self.focus, self.picture
+        self.m.prepare()
 
     def command(self, what, *a):
         m = self.m
@@ -307,6 +308,12 @@ class Runner:
         elif what in ("turn", "ring"):
             if m:
                 getattr(m, what)(a[0])
+        elif what == "touch":                               # a quick tap must still be long enough to be noticed
+            if m and a:
+                self.down.setdefault("touch", m.ms)
+                m.touch(*a)
+            elif m:
+                m.at(max(m.ms, self.down.pop("touch", 0) + 100), m.touch)
         elif what == "light":
             self.light = a[0]
             if m:
@@ -524,6 +531,7 @@ class Window:
         messagebox.showinfo("Keyboard and mouse", "Arrow keys, Enter = OK, Esc = MENU\nP = playback, I = INFO, 1 = Fn1, 2 = Fn2\n"
                             "Space = shutter, F = focus only\n+ and - = zoom, [ and ] = rear dial\n\n"
                             "Shutter: click to focus and shoot, right-click and hold to focus only.\n"
+                            "Screen: the mouse is your finger, tap or swipe as on the real one.\n"
                             "Dials: turn them with the mouse wheel.\n\nIf the camera gets stuck, take out the battery.")
 
     def report(self):
@@ -748,6 +756,10 @@ class Window:
         self.screen = round(720 * k), round(480 * k)
         c.create_rectangle(60 * k, 196 * k, 780 * k, 676 * k, fill="black", outline="")
         self.picture = c.create_image(60 * k, 196 * k, anchor="nw")
+        self.finger = 0
+        c.tag_bind(self.picture, "<ButtonPress-1>", lambda e: self.touch_screen(e, True))
+        c.tag_bind(self.picture, "<B1-Motion>", lambda e: self.touch_screen(e, True))
+        c.tag_bind(self.picture, "<ButtonRelease-1>", lambda e: self.touch_screen(e, False))
         self.message = self.word(420, 436, "", 13, DIM, justify="center")
         self.box(840, 176, 1050, 290, 18, fill="#1f2022", outline="")
         r = 33
@@ -880,6 +892,15 @@ class Window:
             self.c.itemconfig(shape, fill=KEY_ON if on else colour)
         self.send("shutter", on) if name == "shutter" else self.send("button", name, on)
 
+    def touch_screen(self, e, on):
+        """The mouse as a finger on the camera's screen, at most 40 reports a second."""
+        if not on:
+            self.finger = 0
+            return self.send("touch")
+        if time.perf_counter() - self.finger > 0.025:
+            self.finger = time.perf_counter()
+            self.send("touch", (e.x - 60 * self.k) * 640 / self.screen[0], (e.y - 196 * self.k) * 480 / self.screen[1])
+
     def key(self, name, on):
         """Keyboards repeat a held key as release-press pairs, so a release counts only if no press follows."""
         if on:
@@ -969,6 +990,9 @@ def test_child(pipe):
         m.uc.going = False
         pipe.send(f"speed {x.LiveUc.SPEED:.0f} rounds per ms ({x.REFERENCE} on the tuning PC), {x.LiveUc.TICK * 1000:.2f} ms per camera ms")
         pipe.send(f"ran {m.ms} ms, {m.r(0)} rounds, {m.stop_reason}")
+        import xz2_image, xz2_stabiliser                    # not needed before the first photo: are they in the package?
+        frame = xz2_image.develop(xz2_image.sensor_frame(*x.scene(None)))
+        pipe.send(f"raw picture developed: {frame.shape[1] // 2} x {frame.shape[0]}; {xz2_stabiliser.__name__} found")
         pipe.send(m.ms >= 200 and m.r(0) > 1000)
     except Exception:
         pipe.send(traceback.format_exc())
