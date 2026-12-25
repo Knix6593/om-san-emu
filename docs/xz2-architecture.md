@@ -35,7 +35,7 @@ Release code = press code - 0x40.
 - **Mode dial:** resistor ladder on ADC channel 0 (0xF01502C4 low half). value >> 4 against E5 CC B2 98 7F 66 4D 34 1A.
   Positions: 1 iAUTO, 2 P, 3 A, 4 S, 5 M, 6 C1, 7 C2, 8 SCN, 9 ART; 0 unused. Settles after about 0.3 s. Event 02018001.
 - **Rear dial:** up/down counter 0x800001C0 byte 2, centred on 0x7F, two counts per click. Event 02018002.
-- **Front ring:** two-phase encoder 0xF01502F0 bits 0 and 16, interrupts 100 and 101. Event 0201800B.
+- **Front ring:** two-phase encoder 0xF01502F0 bits 0 and 16, interrupts 100 and 101. Event 0201800B. Four pulses are one click; each must be served before the next, or the count (byte 0x2EE of the block at 0x6FE097A4) goes wrong.
 - **Pins** (port.bit), active low: 2.0 flash raised; 2.10 focus home sensor; 2.11 a second lens sensor (unconfirmed);
   2.13 accessory on the accessory port; 2.14 analogue AV cable. Pin 5.10 low = may sleep.
 - **Input clock:** 0x80000144 bits 22:16, 7-bit, about 512 Hz.
@@ -174,3 +174,10 @@ Movie encoder (REC shows, nothing is saved), raw development registers (0xF01100
 printing, USB writes, aperture position sensor, wireless flash, touch screen, the image stabiliser (it has a processor of
 its own), switch bit 9. In the emulator REC does not stop once started. After
 power-off the emulated lens stops at 473 instead of 427; not investigated.
+
+## Waits found through slow spots (2026-12-25)
+- 0xA0091008: starts and stops pulse outputs of the lens. The firmware writes the stop bits and waits until they read 0 (0x11C76C).
+- 0xF011F130 bit 0: done, for the block at 0xF011F000 next to raw development (0x6706CC).
+- 0xF0100588: with a long exposure, live view waits here for its last frame (0x1AC1F4).
+- 0xF0100020 and 0xF0100004 give the frame time (0xC0E4C). A wrong value there makes live view choose exposures of many frames.
+- For 16:9, 3:2 and 1:1 a full 4:3 picture is developed and then cropped in place. The emulator does not follow that yet: saved files are right, the review screen is not.

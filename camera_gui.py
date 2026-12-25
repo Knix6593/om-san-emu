@@ -29,7 +29,7 @@ import zipfile
 
 import xz2_boot as x
 
-VERSION = "0.4"
+VERSION = "0.5"
 SOURCE = "https://github.com/Knix6593/om-san-emu"
 HERE = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))        # inside the .exe, or this folder
 HOME = os.path.join(os.path.expanduser("~"), ".om-san-emu")
@@ -818,10 +818,10 @@ class Window:
         f = group("Front of the camera")
         row = ttk.Frame(f)
         row.pack(fill="x")
-        ttk.Button(row, text="\u25c0", width=3, takefocus=0, command=lambda: self.send("ring", -4)).pack(side="left", padx=2)
+        ttk.Button(row, text="\u25c0", width=3, takefocus=0, command=lambda: self.send("ring", 4)).pack(side="left", padx=2)
         ring = ttk.Label(row, text="lens ring", anchor="center")
         ring.pack(side="left", expand=True, fill="x")
-        ttk.Button(row, text="\u25b6", width=3, takefocus=0, command=lambda: self.send("ring", 4)).pack(side="left", padx=2)
+        ttk.Button(row, text="\u25b6", width=3, takefocus=0, command=lambda: self.send("ring", -4)).pack(side="left", padx=2)
         for event, d in (("<Button-4>", 4), ("<Button-5>", -4)):
             ring.bind(event, lambda e, d=d: self.send("ring", d))
         ring.bind("<MouseWheel>", lambda e: self.send("ring", 4 if e.delta > 0 else -4))

@@ -287,19 +287,25 @@ class XZ2:
         for base, size in IO:
             uc.mmio_map(base, size, self._read, base, self._write, base)
         self.period, self.next, self.blocks = period, period, 0
-        self.reg, self.first, self.repeat, self.by_reg, self.guessed = {}, {}, {}, {}, collections.Counter()
+        self.reg, self.first, self.repeat, self.guessed = {}, {}, {}, collections.Counter()
+        self.shot = False                                   # shape of the picture being saved, once known
+        self.waits = self.ring_left = self.ring_at = 0
+        self.loop = 0, 0                                    # register being read over and over, and how often
         self.ms, self.t0, self.laps = 0, [None] * 6, [0] * 6
         self.fixed = {0xF01502C0 + 4 * i: 0x08000800 for i in range(8)}      # 12-bit sensor ADC: mid-scale
         self.fixed[0xF01502D0] = 0x0C400A00                 # battery voltage: full; battery temperature: normal
         self.fixed.update({0x18000300: 0xFFFF, 0x18000204: 0xFFFF})         # second processor: idle
         self.fixed[0xE1E02420] = 1                          # clock chip: ready, then its acknowledge bytes
         self.fixed[0xE1E0241C] = lambda: 0x530053 | self.reg.get(0xE1E02418, 0) >> 8 & 0xFF00
+        self.fixed[0xA0050030] = 0                          # focus motor driver: idle
+        self.fixed[0xA0091008] = 0                          # pulse outputs: writing asks for a stop, bits clear when stopped
         self.fixed[RING] = lambda: self.reg.get(RING, 0)
-        self.fixed[TIMING + 0x588] = lambda: self.exposed  # frames into a long exposure, 0 to the number of extra frames
+        self.fixed[0xF011F130] = 1                          # picture block next to raw development: finished at once
+        self.fixed[TIMING + 0x588] = lambda: self.wait(self.exposed)  # frames into a long exposure, 0 to the number of extra frames
         self.fixed[TIMING + 0x590] = self.fixed[TIMING + 0x594] = self.sensor_position
-        self.fixed[ENGINE + 0x18] = lambda: self.done[ENGINE]
+        self.fixed[ENGINE + 0x18] = lambda: self.wait(self.done[ENGINE])
         self.fixed[ENGINE + 0x8C] = lambda: (self.reg.get(ENGINE + 0x410, 0) & 0x1FFF) + 1         # lines written: all
-        self.fixed[RESIZER + 0x28] = lambda: self.done[RESIZER]
+        self.fixed[RESIZER + 0x28] = lambda: self.wait(self.done[RESIZER])
         put = lambda a, on, off=0: lambda: (self.reg.get(a, 0) | on) & ~off
         self.fixed.update({                                 # ready/busy flags: always ready, never busy
             0xE1100000: put(0xE1100000, 0x10, 0x200), 0xE1140000: put(0xE1140000, 0x10, 0x200),
@@ -387,6 +393,14 @@ class XZ2:
         t = lines * clocks // 6
         return t if t > 2 * TICKS_MS else 33 * TICKS_MS
 
+    def wait(self, value):
+        """The value of a register that cannot change before the next millisecond, but that the firmware may read over and over
+        while it waits for the end of an exposure or of a picture's next lines. In live mode such a millisecond is cut short."""
+        self.waits += 1
+        if self.live and self.waits > 20:
+            self.uc.due = 0
+        return value
+
     def sensor_position(self):
         """Line (upper half) and clock within the line (lower half) being read out."""
         lines = (self.reg.get(TIMING + 0x20, 0) >> 16 & 0x1FFF) + 1
@@ -427,13 +441,21 @@ class XZ2:
             return int(self.clock + self.ms / 1000) & mask
         if INPUTS <= a < INPUTS + 0x400:                    # buttons, clock and power inputs: hold still
             return self.reg.get(a, 0xFFFFFFFF if a & 0xFFF in (0x310, 0x314) else 0) & mask
-        v, key = self.reg.get(a, 0), (self.at_pc(), a)
-        self.by_reg.setdefault(a, set()).add(key)
-        n = self.repeat[key] = self.repeat.get(key, 0) + 1
-        if n > (4096 if a in self.reg else 64):             # a register the firmware set itself is probably settled
-            self.guessed[key] += 1
-            v = (~v, v, n, 0)[(n // 8) % 4]
-        return v & mask
+        if a in self.reg:                                   # what the firmware wrote is what it reads
+            at, n = self.loop
+            self.loop = (at, n + 1) if a == at else (at, n - 100) if n > 100 else (a, 0)
+            if n < 50000 or a != at:                        # unless it does nothing else any more
+                return self.reg[a] & mask
+            self.guessed[self.at_pc(), a] += 1
+            return (~self.reg[a], self.reg[a])[n // 8 % 2] & mask
+        key = self.at_pc(), a                               # not understood: if the firmware seems to wait for it, try values
+        n, last = self.repeat.get(key, (0, 0))
+        n = n + 1 if self.ms - last < 5 else 1              # reading it once per frame is not waiting
+        self.repeat[key] = n, self.ms
+        if n <= 64:
+            return 0
+        self.guessed[key] += 1
+        return (0xFFFFFFFF, 0, n, 0)[(n // 8) % 4] & mask
 
     def _write(self, uc, off, size, v, base):
         a = base + off
@@ -496,8 +518,6 @@ class XZ2:
             if dst + n <= RAM:
                 ctypes.memmove(self.host + dst, struct.pack("<I", pat) * (n // 4), n)
         self.reg[a] = v
-        for key in self.by_reg.pop(a, ()):          # a register being rewritten is not a stuck poll
-            self.repeat.pop(key, None)
 
     def finish(self, block):
         """The image processor or resizer has completed what it was started on."""
@@ -668,6 +688,7 @@ class XZ2:
                     pc = WFI + 4
                 self.pending |= 1 << TICK_IRQ
                 self.ms += 1
+                self.waits = 0
                 for n in range(1, 6):
                     if self.timer(n)[1] > self.laps[n]:
                         self.pending |= 1 << TICK_IRQ + n
@@ -1201,9 +1222,9 @@ class LabCamera(Camera):
         self.reg[INPUTS + 0x304] = self.reg.get(INPUTS + 0x304, 0) | 1 << 22
 
     def ring(self, steps):
-        """Front ring: one encoder edge per millisecond."""
-        for k in range(abs(steps)):
-            self.at(self.ms + 1 + k, self._ring_edge, steps > 0)
+        """Front ring, four encoder edges per click. Queued: each waits until the firmware has handled the last one,
+        or they would be miscounted."""
+        self.ring_left += steps
 
     def _ring_edge(self, up):
         v = self.reg.get(RING, 0)
@@ -1217,6 +1238,13 @@ class LabCamera(Camera):
         for k in [k for k in self.keys if k[0] <= self.ms]:
             self.keys.remove(k)
             k[1](*k[2])
+        if any(self.pending >> n & 1 for n in RING_IRQS):
+            self.ring_at = self.ms + 2
+        elif self.ring_left and self.ms >= self.ring_at:
+            up = self.ring_left > 0
+            self.ring_at = self.ms + 2
+            self.ring_left -= 1 if up else -1
+            self._ring_edge(up)
         if self.lens:
             self._barrel()
         self._audio()
@@ -1326,11 +1354,33 @@ class LabCamera(Camera):
         if dst and dst + len(frame) <= RAM:
             ctypes.memmove(self.host + dst, frame, len(frame))
 
+    def _encode(self):
+        """The firmware crops the developed 4:3 picture for the other formats, which _scale does not follow (the review screen
+        after such a shot is scrambled). What it saves is put right here: the first large picture gives the shape."""
+        src, w, h, pitch = (self.reg.get(JPEG + i, 0) for i in (0, 0x20, 0x24, 0x40))
+        at, step = src * 4 % RAM, pitch * 4
+        if self.shot and h == 8 and w in (2976, 3936):      # 1:1 and 3:2: strips from which the compression is chosen
+            line = photograph(self.PICTURE, w // 2, w)[w * w:w * w + w * 2] if self.PICTURE else chart(w // 2, 8, 0)[:w * 2]
+            for y in range(h):
+                ctypes.memmove(self.host + at + y * step, line, w * 2)
+        if self.shot and h > 8 and w >= 64 and at + h * step <= RAM:
+            shape = self.shot = w / h if h > 480 else self.shot
+            if isinstance(shape, float) and abs(shape - 4 / 3) > 0.02:
+                iw, ih = (w, h) if h > 480 else (w, round(w / shape / 2) * 2) if shape > w / h else (round(h * shape / 4) * 4, h)
+                out = photograph(self.PICTURE, iw // 2, ih) if self.PICTURE else chart(iw // 2, ih, 0)
+                x0, y0 = (w - iw) // 4 * 4, (h - ih) // 2
+                for y in range(h):
+                    line = b"\x10\x80" * w
+                    if y0 <= y < y0 + ih:
+                        line = line[:x0] + out[(y - y0) * iw * 2:(y - y0 + 1) * iw * 2] + line[x0 + iw * 2:]
+                    ctypes.memmove(self.host + at + y * step, line, w * 2)
+        super()._encode()
+
     def _scale(self):
         """There is no raw data to develop, so a full-size test chart appears where the developed picture belongs.
         Everything after that point (preview, review screen, thumbnail, files) is made from it."""
         if self.reg.get(ENGINE + 0x10, 0) == 1:             # the sensor's raw frame has been stored
-            self.pictures, self.exposure = {}, self.sensor
+            self.pictures, self.exposure, self.shot = {}, self.sensor, self.sensor
         elif self.exposure and self.reg.get(RESIZER + 0x20, 0) == 0x10:
             at, h, w = self.reg.get(RESIZER + 0x540, 0) * 4 % RAM, self.reg.get(RESIZER + 0x410, 0), self.reg.get(RESIZER + 0x414, 0) * 2
             h = (h - 5) // 16 * 16
