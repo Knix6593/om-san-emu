@@ -151,25 +151,35 @@ def to_ycbycr(jpeg, w, h):
 
 
 class LiveUc:
-    """Unicorn that keeps time by the PC's clock. When a millisecond is up, the next hardware access or hook ends the run instead of
+    """Unicorn that keeps time by the PC's clock. A camera millisecond ends when the emulated processor has had TICK seconds
+    to itself; time spent in this script (hardware accesses, pictures) does not count, so a slow PC gives a slow camera
+    and not one that runs out of time. When a millisecond is up, the next hardware access or hook ends the run instead of
     doing its work; Unicorn then repeats that instruction when the run goes on. Stopping from another thread is not safe
     near an access, as it may be carried out twice, so the watchdog does that only after a long stretch without any."""
-    TICK, QUIET = 0.001, 0.008
+    TICK, QUIET, SPEED = 0.001, 0.008, None
 
     def __init__(self, *a):
+        if LiveUc.SPEED is None:
+            LiveUc.SPEED = 0
+            LiveUc.SPEED = calibrate()
         self.uc = Uc(*a)
-        self.due, self.started, self.busy, self.going = float("inf"), time.perf_counter(), True, True
+        self.due, self.left, self.seen, self.busy, self.going = float("inf"), self.TICK, 0.0, True, True
 
     def _gate(self, fn, late):
+        clock = time.perf_counter
+
         def gated(*a):
-            if time.perf_counter() > self.due:
+            t = clock()
+            if t > self.due:
                 self.due = float("inf")
+                self.left = 0
                 self.uc.emu_stop()
                 return late
-            self.busy = True
+            self.busy, self.seen = True, t
             try:
                 return fn(*a)
             finally:
+                self.due += clock() - t
                 self.busy = False
         return gated
 
@@ -182,21 +192,59 @@ class LiveUc:
     def hook_add(self, kind, fn, *a):
         return self.uc.hook_add(kind, self._gate(fn, None) if kind == UC_HOOK_CODE else fn, *a)
 
+    def used(self):
+        """Processor time used in this millisecond, up to the access being handled."""
+        return self.TICK - (self.left if self.due == float("inf") else max(0.0, self.due - self.seen))
+
     def new_tick(self):
-        self.started = time.perf_counter()
+        self.left = self.TICK
 
     def emu_start(self, *a):
-        self.due, self.busy = self.started + self.TICK, False
+        self.due, self.busy = time.perf_counter() + self.left, False
         try:
             self.uc.emu_start(*a)
         finally:
-            self.busy, self.due = True, float("inf")
+            self.busy = True
+            if self.left:
+                self.left = max(1e-6, self.due - time.perf_counter())
+            self.due = float("inf")
 
     def watch(self):
         while self.going:
             time.sleep(0.004)
             if not self.busy and time.perf_counter() > self.due + self.QUIET:
                 self.uc.emu_stop()
+
+
+REFERENCE, ENOUGH = 285, 0.0004                             # rounds per ms on the PC this was tuned on, and what the firmware needs there
+
+
+def calibrate():
+    """How fast this PC emulates, in rounds of a small loop per millisecond, and from that the length of LiveUc.TICK. On the
+    tuning PC the firmware still started with half of ENOUGH. Too little shows as pages that never come or a black screen."""
+    code = "0f12a0e3 015aa0e3 002091e5 6430a0e3 004095e5 034084e0 004085e5 013053e2 faffff1a 010080e2 f6ffffea"
+    uc, rounds, clock = Uc(UC_ARCH_ARM, UC_MODE_ARM), 5000, time.perf_counter
+    seen = [0, 0.0]                                         # accesses, and the time they took, which LiveUc does not count
+
+    def read(*_):
+        t = clock()
+        seen[0] += 1
+        if seen[0] % rounds == 0:
+            uc.emu_stop()
+        seen[1] += clock() - t
+        return 0
+
+    uc.ctl_set_cpu_model(A.UC_CPU_ARM_946)
+    uc.mem_map(0, 0x2000)
+    uc.mem_write(0, bytes.fromhex(code))                    # reads a register, then goes 100 times through memory
+    uc.mmio_map(0xF0000000, 0x1000, read, None, lambda *_: None, None)
+    best = 0
+    for n in range(12):                                     # the best of a few, as the PC may be busy with something else
+        seen[1], t = 0.0, clock()
+        uc.emu_start(8 if n else 0, 0xFFFFFFF0)
+        best = max(best, rounds / 1000 / (clock() - t - seen[1]))
+    LiveUc.TICK = max(0.0003, min(0.01, ENOUGH * REFERENCE / max(1, best)))
+    return best
 
 
 class XZ2:
@@ -290,7 +338,7 @@ class XZ2:
     def now(self):
         """Time in 12 MHz counts: delivered ticks plus progress within the current one."""
         if self.live:
-            part = min(1.0, (time.perf_counter() - self.uc.started) / self.uc.TICK)
+            part = min(1.0, self.uc.used() / self.uc.TICK)
         else:
             part = min(1.0, max(0.0, 1 - (self.next - self.blocks) / self.period))
         return int((self.ms + part) * TICKS_MS)
@@ -1388,7 +1436,7 @@ def render(shot):
     from PIL import Image
     size, (w, h), raw, layers, colours = shot
     view = Image.new("RGB", size)
-    if raw:
+    if raw and raw.count(0) != len(raw):                    # memory not written yet would come out green
         planes = [Image.frombytes("L", wh, data) for wh, data in
                   (((w, h), raw[0::2]), ((w // 2, h), raw[1::4]), ((w // 2, h), raw[3::4]))]
         view = Image.merge("YCbCr", [p.resize(size) for p in planes]).convert("RGB")

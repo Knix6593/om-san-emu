@@ -26,6 +26,7 @@ jobs:
           $p = Start-Process dist/om-san-emu.exe -ArgumentList "--self-test" -PassThru
           if (-not $p.WaitForExit(120000)) { $p.Kill(); throw "It did not finish" }
           if ($p.ExitCode -ne 0) { Get-Content "$HOME/.om-san-emu/errors.txt" -ErrorAction Ignore; throw "Exit code $($p.ExitCode)" }
+          Get-Content "$HOME/.om-san-emu/self-test.txt"
           Get-FileHash dist/om-san-emu.exe
       - uses: actions/upload-artifact@v4
         with:

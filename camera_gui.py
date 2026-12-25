@@ -27,7 +27,7 @@ import zipfile
 
 import xz2_boot as x
 
-VERSION = "0.2"
+VERSION = "0.3"
 SOURCE = "https://github.com/Knix6593/om-san-emu"
 HERE = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))        # inside the .exe, or this folder
 HOME = os.path.join(os.path.expanduser("~"), ".om-san-emu")
@@ -128,16 +128,27 @@ class Runner:
         self.heard, self.last, self.sent, self.usb_said, self.speed = 0, None, 0.0, 0, (time.perf_counter(), 0)
         self.tell("state", "loading")
         self.image, *self.nd = load_firmware(path)
+        waiting = []
         self.parts, self.card, self.backup = load_state(*self.nd) or (None, x.blank_card(), bytearray(256))
+        if not self.backup[0xA] & 2:                        # a setup that was never finished: do it again, but keep the card
+            self.parts, self.backup = None, bytearray(256)
         if self.parts is None:
             self.tell("state", "first")
+            self.setup = 0
             for _ in range(4):                              # a busy PC can make the camera miss a key
                 self.first_start()
                 if self.backup[0xA] & 2:                    # date set, which is the last thing it asks for
                     break
                 self.parts, self.backup = None, bytearray(256)
             self.backup[0xA] |= 1                           # assumed to be the chip's "power was never lost" bit
+            waiting = []
+            while self.pipe.poll():                         # buttons tried meanwhile were not meant for this
+                waiting.append(self.pipe.recv())
+        self.tell("pc", x.LiveUc.SPEED / x.REFERENCE)
         self.power_on()
+        for what, *a in waiting:
+            if what not in ("button", "shutter", "turn", "ring", "battery"):
+                self.command(what, *a)
 
     def camera(self):
         m = self.m = x.LabCamera(self.image, *self.nd, parts=self.parts, card=self.card, live=True)
@@ -149,10 +160,11 @@ class Runner:
     def first_start(self):
         """What a new owner does: switch on, off, and on again, choose English, and set the date and home city."""
         def run(ms):
-            end = m.ms + ms
+            end, before = m.ms + ms, m.ms
             while m.ms < end:
-                m.run(5, until_ms=min(end, m.ms + 40))
-                self.show()
+                m.run(5, until_ms=min(end, m.ms + 200))
+                self.setup, before = self.setup + m.ms - before, m.ms
+                self.tell("setup", min(99, self.setup // 270))
 
         def off():
             m.press("power", m.ms + 1, 150)
@@ -382,7 +394,7 @@ class Window:
         self.k = k = max(0.55, min(1.0, (tk.winfo_screenheight() - 150) / 730, (tk.winfo_screenwidth() - 290) / 1090))
         self.folder, self.shots, self.pressed = tempfile.TemporaryDirectory(ignore_cleanup_errors=True), queue.Queue(1), {}
         self.mode, self.toggles, self.state, self.photo = 2, {}, "loading", None
-        self.releases, self.closing, self.muted = {}, False, T.BooleanVar(value=False)
+        self.releases, self.closing, self.muted, self.pc = {}, False, T.BooleanVar(value=False), 0
         tk.title("om-san-emu: XZ-2")
         tk.report_callback_exception = lambda *e: note_error("".join(traceback.format_exception(*e)))
         try:
@@ -440,7 +452,8 @@ class Window:
                             "Unofficial; not connected with Olympus, OM Digital Solutions or Sanyo. It contains no camera firmware. "
                             "A good run here does not make a firmware file safe to flash.\n\n"
                             f"Free software under the GNU GPL, version 2, without any warranty. Source code and licence:\n{SOURCE}\n\n"
-                            "Uses the Unicorn CPU emulator (GPL-2.0), Python and Pillow.")
+                            "Uses the Unicorn CPU emulator (GPL-2.0), Python and Pillow.\n\n"
+                            + (f"This PC emulates at {self.pc:.0%} of the speed of the PC it was made on." if self.pc else ""))
 
     def other_firmware(self):
         path = ask_firmware(self.tk)
@@ -489,6 +502,10 @@ class Window:
                 play(*a, self.folder.name)
         elif what == "speed":
             self.speed.config(text=f"Speed: {a[0]:.0%} of a real camera")
+        elif what == "pc":
+            self.pc = a[0]
+        elif what == "setup":
+            self.say_on_screen(f"Setting up the camera for the first time...\n{a[0]}%")
         elif what == "log":
             self.note(a[0])
         elif what == "exported":
@@ -498,7 +515,7 @@ class Window:
 
     def changed(self, state, detail=""):
         self.state = state
-        text = {"loading": "Reading the firmware...", "first": "First start: setting up the camera...",
+        text = {"loading": "Reading the firmware...", "first": "Setting up the camera for the first time...",
                 "saving": "Saving...", "off": "Switched off\nClick the power button", "on": "Starting..."}.get(state)
         if state in ("saving", "off"):
             self.c.itemconfig(self.picture, image="")
@@ -507,7 +524,7 @@ class Window:
         if text:
             self.say_on_screen(text)
         if state == "first":
-            self.hint.config(text="First start: the camera sets itself up, switching off and on a few times. About 20 seconds.")
+            self.hint.config(text="First start: the camera sets itself up, switching off and on a few times. This takes about 20 seconds, longer on a slow PC.")
         elif state == "on":
             self.hint.config(text="Ready. Point at a control to see what it does.")
         if state == "refused":
@@ -866,6 +883,7 @@ def test_child(pipe):
         pipe.send("camera memory and hardware set up")
         m.run(20, until_ms=200)
         m.uc.going = False
+        pipe.send(f"speed {x.LiveUc.SPEED:.0f} rounds per ms ({x.REFERENCE} on the tuning PC), {x.LiveUc.TICK * 1000:.2f} ms per camera ms")
         pipe.send(f"ran {m.ms} ms, {m.r(0)} rounds, {m.stop_reason}")
         pipe.send(m.ms >= 200 and m.r(0) > 1000)
     except Exception:
@@ -893,8 +911,12 @@ def self_test(tk):
     except (EOFError, OSError) as e:
         said += [repr(e), False]
     child.join(10)
+    said = "\n".join(map(str, said)), said[-1]
+    os.makedirs(HOME, exist_ok=True)
+    with open(os.path.join(HOME, "self-test.txt"), "w", encoding="utf-8") as f:
+        f.write(said[0] + "\n")
     if not said[-1]:
-        note_error("\n".join(map(str, said)) + f"\nexit code of the second process: {child.exitcode}")
+        note_error(said[0] + f"\nexit code of the second process: {child.exitcode}")
     sys.exit(0 if said[-1] else 1)
 
 

@@ -84,6 +84,8 @@ camera goes through its own first-time setup: language, date and home city. Afte
 - **Panel on the right:** front controls, cables, viewfinder, card, what is in front of the lens (colour bars or a bird, light, distance), and saving your photos.
 - **If it gets stuck,** take out the battery and switch it on again. The movie button does this for now.
 
+On a slow PC the camera runs slower than the real one instead of failing; the speed is shown at the lower right.
+
 Settings, internal memory and card are kept in `.om-san-emu` in your home folder. The clock follows your PC. Sounds play
 when they are complete, so slideshow music is only heard after it stops.
 
