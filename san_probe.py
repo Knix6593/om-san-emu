@@ -113,7 +113,7 @@ def expand(data):
 
 
 def load_update(path):
-    """(camera from san_models.py, main program, ND1, ND2) from an update file as downloaded, or from the main record with the
+    """(camera from san_models.py, main program, two resource records) from an update file as downloaded, or from the main record with the
     other two beside it. ValueError if the emulator does not know this firmware."""
     import san_models
     with open(path, "rb") as f:
@@ -139,10 +139,10 @@ def load_update(path):
         raise ValueError("This is neither an Olympus SAN_E update file nor the main program from one.")
     main = expand(found["MAIN"])
     model = san_models.BY_PROGRAM.get(hashlib.sha256(main).hexdigest())
-    if not model or not {"ND1", "ND2"} <= set(found):
+    if not model or not set(model["records"]) <= set(found):
         raise ValueError("The emulator does not know this firmware. It runs " +
                          ", ".join(f"{m['name']} ({m['update']})" for m in san_models.MODELS) + ".")
-    return model, main, found["ND1"], found["ND2"]
+    return (model, main, *(found[n] for n in model["records"]))
 
 
 def is_sparc(b):
@@ -208,7 +208,7 @@ def looks_arm(w):
     al = sum((x >> 28) == 0xE for x in w) / len(w)
     vec = sum((x >> 24) in (0xEA, 0xE5, 0xE1) for x in w[:8])
     entry = any(x & 0xFFFFFFC0 == 0xE3A000C0 or x >> 24 == 0xE1 and x & 0xFFFFF0 == 0x21F000 for x in w[:4])      # C-5060: starts at once
-    return al > 0.25 and (vec >= 5 or entry), al
+    return al > 0.6 or al > 0.25 and (vec >= 5 or entry), al          # the oldest have no vector table at the start
 
 
 def analyse_code(b):

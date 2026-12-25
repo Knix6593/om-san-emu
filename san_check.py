@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """san_check.py - does the emulator still do what it did, and does it do anything odd?
 
-    py san_check.py XZ2-UPDATE.bin [XZ10-UPDATE.bin] [--only NAME ...] [--jobs N]        about 10 minutes
-    py san_check.py XZ2-UPDATE.bin [XZ10-UPDATE.bin] --record "reason"        accept the present results as the new reference
+    py san_check.py UPDATE.bin ... [--only NAME ...] [--jobs N]        any of the cameras; 40 minutes for all
+    py san_check.py UPDATE.bin ... --record "reason"        accept the present results as the new reference
 
 Two kinds of runs:
   exact   Not in real time, so every run is the same to the last instruction. The results are compared with golden.json, layer
@@ -48,6 +48,12 @@ EXACT = {
     "xz2-modes": ("XZ-2", 7000, [(2500, "mode", 1), (3200, "mode", 3), (3600, "ring", 3), (4200, "mode", 5), (5000, "mode", 8), (6000, "mode", 9)]),
     "xz2-touch": ("XZ-2", 7500, [(2500, "touch", (320, 240)), (2600, "touch", ()), (6000, "touch", (30, 60)), (6100, "touch", ())]),
     "xz2-movie": ("XZ-2", 7500, [(2500, "press", "movie"), (5000, "press", "movie")]),
+    "sz12-start": ("SZ-12", 5500, []),
+    "sz12-menu": ("SZ-12", 10500, [(5000, "press", "menu"), (6000, "press", "down"), (6700, "press", "ok"), (7700, "press", "menu"),
+                                   (8400, "press", "menu"), (9200, "press", "play")]),
+    "sp600-start": ("SP-600UZ", 5000, []),
+    "sp600-menu": ("SP-600UZ", 10000, [(3500, "press", "menu"), (4200, "press", "up"), (4900, "press", "ok"), (7000, "press", "down"),
+                                       (7700, "press", "ok"), (8500, "press", "menu")]),
     "xz10-start": ("XZ-10", 7000, []),
     "xz10-menu": ("XZ-10", 14000, [(6500, "press", "menu"), (8500, "press", "down"), (9500, "press", "ok"), (10500, "press", "menu"), (12000, "press", "menu")]),
 }
@@ -98,7 +104,6 @@ def first_start(model, data, path):
     kept = {"parts": None, "backup": bytearray(256)}
     if not x.set_up(lambda: new_camera(model, data, kept)):
         raise RuntimeError(f"the set-up of the {model['name']} went wrong")
-    kept["backup"][0xA] |= 1
     kept["parts"] = {k: bytearray(v) for k, v in kept["parts"].items()}
     with open(path, "wb") as f:
         pickle.dump(kept, f)
@@ -118,7 +123,8 @@ def exact(name, model, data, start):
         m.run(3600, until_ms=ms)
         shot = x.snapshot(m)
         size, area, view, layers, colours, box = shot
-        screens.append([ms, *map(sha, (view, *layers, repr((size, area, colours, box)).encode()))])
+        planes, sizes = [data for _, _, data in layers], [(w, h) for w, h, _ in layers]
+        screens.append([ms, *map(sha, (view, *planes, repr((size, area, sizes, colours, box)).encode()))])
     blocks = {}
     for a, (how, _) in m.first.items():
         blocks.setdefault(a >> 12, []).append((a, how))
@@ -322,8 +328,11 @@ def main():
         pictures = a.pictures or folder
         os.makedirs(pictures, exist_ok=True)
         starts = {n: os.path.join(folder, n) for n in firmware}
-        for f in [pool.submit(first_start, model, data, starts[n]) for n, (model, data) in firmware.items()]:
+        print("setting up new cameras, which can take 20 minutes with an XZ-10 and a few without", flush=True)
+        setups = {pool.submit(first_start, model, data, starts[n]): n for n, (model, data) in firmware.items()}
+        for f in cf.as_completed(setups):
             f.result()
+            print(f"  {setups[f]} ready after {time.time() - t0:.0f} s", flush=True)
         print(f"first power-on done, {time.time() - t0:.0f} s", flush=True)
         wanted = [n for n in EXACT if EXACT[n][0] in firmware and (not a.only or n in a.only)]
         todo = [(n, *firmware[EXACT[n][0]], starts[EXACT[n][0]], pictures) for n in wanted]

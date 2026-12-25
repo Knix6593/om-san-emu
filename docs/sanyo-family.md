@@ -49,7 +49,7 @@ The idea is that of [om-emu](https://github.com/flatpanda/om-emu): the emulator 
 gives its address for each camera.
 
 - `xz2_boot.py` contains no firmware addresses. It asks for `place("flash read")`.
-- `san_models.py` has one table per camera: 48 places, moved register blocks, the button matrix, interrupts.
+- `san_models.py` has one table per camera: about 50 places, moved register blocks, the button matrix, interrupts.
 - `san_port.py` fills such a table by comparing two programs. It pairs runs of instructions that occur once in both, then what
   their calls lead to, then data by the instructions that load it. For the XZ-10 it finds 37 of 48 places. All agree with what
   was found by hand; the others were settled by hand, with the reason next to them, or are `None`.
@@ -77,7 +77,44 @@ buttons, clock, settings kept in flash.
 exposure does not follow the light. Untested: touch screen, sound, USB, HDMI.
 **Guessed:** that the motors at 0xE23A4050 belong to the stabiliser, and where they rest; interrupt 121 once per frame.
 
+## SZ-12 and SP-600UZ: what differs from the XZ-2
+
+| Subject | SZ-12 | SP-600UZ |
+|---|---|---|
+| Program | at 0; interrupt table at 0x57EA0004 | at 0x40000000 |
+| Interrupt controller | same | older: 0xF0040000, 32 lines, each with a priority and a source number; the source numbers are the same |
+| Timers | same | 0xF0084000, registers inside unchanged |
+| I2C | same | older block at 0xE1100000, laid out like the one in NEC's V850, interrupt 11 |
+| Display | same | older: 240 lines, one colour table for both overlays |
+| Clock | power chip at I2C 0x60; days and months count from 0 | power chip read bit by bit over pins; seconds since 1990 in 0x41 to 0x44, date-valid flag in 0x51 |
+| Flash | through devices | through devices |
+| Buttons | same matrix, other positions | same; zoom and movie are on it too |
+| Battery and other analogue inputs | same | 0xF01502A0 to 0xF01502B0 |
+
+By way of the XZ-10, 18 of the SZ-12's places were found automatically; the rest were found by hand or are `None`.
+
+**Works on both:** start, first-time setup, English menus, clock, settings kept in flash, power off and on. The SZ-12 also has live view.
+**Does not work on either:** taking a photo (the camera gets stuck after the shutter button), zoom. USB, HDMI and sound are untested.
+**Skipped:** the lens start-up and parking (four functions return at once), and on the SP-600UZ the sensor's serial number.
+**Wrong on the SZ-12:** the live picture is too bright; it comes up in super macro with ISO High. Movies are untested.
+**Wrong on the SP-600UZ:** live view and playback stay black; movie time is 0:00, so the movie button says "CARD FULL"; for a moment after the start it
+reports "EXTRDAT DATA NON EXIST", because the built-in manual is not in the update file.
+
+One rule learned here holds for all cameras: when the resizer reads straight from the JPEG decoder (its source is the decoder's
+destination), only a few lines are kept in the chip and nothing is written to memory.
+
+## One set of controls
+
+`san_controls.py` names the controls once for all cameras (`ok`, `menu`, `tele`, `movie` ...), with their label and key. The table of a
+camera says where each one is wired; a camera without a control has no entry, and the window leaves it out.
+
 ## Next in the chain
 
-The SZ-12 is linked at another base address, with its interrupt table at 0x57EA0004. By way of the XZ-10, 18 of the 48 places
-are found automatically. It has not been started.
+First trials only, with tables that are not in the program yet. The mju 7000, mju 1060, FE-370 and SP-550UZ start their tasks with the SP-600UZ's older blocks,
+but show nothing so far.
+
+- Interrupts enter through a table of pointers at the top of memory: 0x43FFFFE4 (mju 7000, mju 1060) or 0x41FFFFE4 (FE-370, SP-550UZ).
+- A second small processor has the keys, clock and battery. It is on a serial line at 0xF008C000 and asks for every byte with interrupt 0.
+  A message is one byte with type and number, its data, 0 and 0xA5; both sides send back what they got. `Helper` in `xz2_boot.py` speaks this,
+  but does not know most of the answers yet.
+- The SP-310 and C-5060WZ are linked at 0x10000.

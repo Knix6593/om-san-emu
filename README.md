@@ -8,12 +8,24 @@ PC, from reset, with the hardware around it modelled in Python.
 > related to flatpanda's om-emu. Nothing here writes to a camera. A good run in the emulator says **nothing** about
 > whether a modified file is safe to flash.
 
+> **Only the XZ-2 has most of its functions correctly emulated.** The other cameras (XZ-10, SZ-12, SP-600UZ) are work in
+> progress: they start and their menus work, but they cannot take photos yet. See [the table below](#the-cameras).
+
 ![The camera window](images/gui.png)
 
 *The picture is a test chart, because there is no image sensor; a bird photo can be put in front of the lens instead. The menus, icons, file handling and exposure
 numbers come from the firmware.*
 
-## What works
+## The cameras
+
+| Camera | Update file | State |
+|---|---|---|
+| **XZ-2** | `SAN_E_531`, 1.3 | Most functions work, see the next table |
+| XZ-10 | `SAN_E_546`, 1.1 | *Work in progress.* Start, setup, menus and live view work. No photos or movies |
+| SZ-12 | `SAN_E_541`, 1.1 | *Work in progress.* Start, setup, menus and live view work, but the picture is too bright. The camera gets stuck after the shutter button; no zoom |
+| SP-600UZ | `SAN_E_432`, 1.1 | *Work in progress.* Start, setup and menus work. Live view stays black. The camera gets stuck after the shutter button; no zoom |
+
+## What works on the XZ-2
 
 | Area | State |
 |---|---|
@@ -30,7 +42,8 @@ numbers come from the firmware.*
 | Exposure | Shutter time, aperture, sensitivity and the grey filter make photos, movies and live view lighter or darker |
 | Accessory port | VF-2, VF-3 and VF-4 viewfinders |
 
-**Not done:** the effect of colour settings and art filters on the picture, noise and depth of field, digital stabilisation of movies, JPEG Edit (its result stays black
+**Not done:** waking from sleep (after a minute without a key the camera goes to sleep, which counts as off here), the Wi-Fi SD cards
+FlashAir and Eye-Fi, the effect of colour settings and art filters on the picture, noise and depth of field, digital stabilisation of movies, JPEG Edit (its result stays black
 or unchanged), MTP, printing, writing to the camera over USB, HDMI copy protection,
 accessories other than viewfinders.
 
@@ -51,7 +64,7 @@ programs packed this way. If it stops working, look in `errors.txt` in the setti
 
 This repository contains no Olympus code, sounds or fonts, and please don't post any in issues or pull requests.
 
-1. Get the XZ-2 version 1.3 update file, `SAN_E_531_1300_0000_0000.bin`.
+1. Get the update file of one of the cameras above, best the XZ-2's version 1.3, `SAN_E_531_1300_0000_0000.bin`.
 2. Without the `.exe`: install Python 3 and the packages:
    ```
    py -m pip install -r requirements.txt
@@ -76,7 +89,8 @@ py camera_gui.py
 ```
 
 or start `om-san-emu.exe`. Choose the update file when it asks. The first start takes about 30 seconds, because the
-camera goes through its own first-time setup: language, date and home city, then Menu > Reset. After that it starts in a few seconds.
+camera goes through its own first-time setup: language, date and home city, then Menu > Reset on some models. After that it starts in a few seconds.
+The window shows only the controls that the camera has. Each camera keeps its own settings, memory and card.
 
 - **Click** the buttons, or use the keyboard: arrows, Enter = OK, Esc = MENU, P = playback, I = INFO, Space = shutter,
   F = focus only, + and - = zoom, [ and ] = rear dial, 1 and 2 = Fn1 and Fn2. The status line names whatever the mouse is over.
@@ -124,16 +138,20 @@ connected unless you give a hold time:
 
 ![USB, HDMI, AV, viewfinder, internal memory and jammed lens](images/connections.png)
 
-## The XZ-10
+## The other cameras: work in progress
 
-The XZ-10 (firmware 1.1) has a newer chip and is the second camera on the same emulator. It starts, goes through its first-time
-setup, shows live view, and its buttons and menus work. **It cannot take photos or movies yet.** Command line only:
+All of them open in the window like the XZ-2, and use the same names for `--press` on the command line:
 
 ```
-py xz2_boot.py SAN_E_546_1101_0000_0000.bin --live --camera-ms 9000 --press menu@6000 --out xz10
+py xz2_boot.py SAN_E_541_1100_0000_0000.bin --live --camera-ms 9000 --press menu@6000 --out sz12
 ```
+
+The XZ-10 has a newer chip, the SZ-12 the same generation as the XZ-2, and the SP-600UZ an older one. On the SZ-12 and SP-600UZ the
+lens is not modelled: its start-up is skipped. The [notes on the family](docs/sanyo-family.md) say what differs.
 
 ![The XZ-10's live view and menu](images/xz10.png)
+![The SZ-12's live view and menu](images/sz12.png)
+![The SP-600UZ's shooting screen, without a picture, and menu](images/sp600uz.png)
 
 ## Other Sanyo-built cameras
 
@@ -147,18 +165,18 @@ py san_port.py XZ2.bin OTHER.bin          where everything the emulator needs is
 
 ## Checking changes
 
-`san_check.py` runs both cameras through start, menus, photo, movie, touch and mode changes. These runs are identical every
+`san_check.py` runs every camera through start and menus, and the XZ-2 also through photo, movie, touch and mode changes. These runs are identical every
 time, so screens, files, flash writes and register use are compared with `golden.json`. Then it checks in real time that photos show
 their scene, movies decode completely and play at the right pace, and the camera keeps up. After every run it looks for signs of
-trouble, such as interrupts nobody answers. It takes 10 to 15 minutes.
+trouble, such as interrupts nobody answers. It takes about 40 minutes for all four, half of it for the XZ-10's first-time setup; give it the files you have.
 
 ```
-py san_check.py SAN_E_531_1300_0000_0000.bin SAN_E_546_1101_0000_0000.bin
+py san_check.py SAN_E_531_1300_0000_0000.bin SAN_E_546_1101_0000_0000.bin SAN_E_541_1100_0000_0000.bin SAN_E_432_1101_0000_0000.bin
 ```
 
 ## Documentation
 
-- [The Sanyo family](docs/sanyo-family.md): other models, shared code, what differs on the XZ-10
+- [The Sanyo family](docs/sanyo-family.md): other models, shared code, what differs on the XZ-10, SZ-12 and SP-600UZ
 - [Architecture map](docs/xz2-architecture.md): registers, interrupts and firmware functions, by subsystem
 - [Boot, flash and kernel](docs/xz2-boot-flash-kernel.md): memory map, flash layout, RTOS, display
 - [Firmware container](docs/xz2-firmware-container.md): how the update file is scrambled and split, and the Sanyo family
@@ -173,8 +191,10 @@ This work was done with AI assistance: Claude, by Anthropic, wrote the code and 
 
 ## Plans
 
-1. Photos on the XZ-10, then the SZ-12 and further back along the family
-2. JPEG Edit, and what the colour settings do
+1. Start and menus on the older cameras: mju 7000, mju 1060, FE-370, SP-550UZ, SP-310, C-5060WZ
+2. Then each camera's own functions: photos, movies, lens, live view
+3. A firmware from outside this group, to see how far the design carries
+4. JPEG Edit, and what the colour settings do
 
 ## Credits
 

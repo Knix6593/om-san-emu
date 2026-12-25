@@ -51,6 +51,7 @@ written. A register polled over 64 times from one place (4096 if the firmware wr
 values; those are the "guessed polls".
 """
 import argparse
+import calendar
 import collections
 import concurrent.futures
 import ctypes
@@ -72,7 +73,8 @@ from unicorn import UC_MODE_ARM, UC_PROT_ALL, Uc, UcError
 from unicorn import arm_const as A
 
 RAM = 0x10000000                       # 256 MB, seen at 0x0, 0x40000000 (uncached) and 0x60000000
-INTC, FILL = 0xE1E00000, 0xF0030000
+INTC, LINES, FILL = 0xE1E00000, 0xF0040000, 0xF0030000       # interrupt controller, the older kind, rectangle filler
+HELPER, HELPER_IRQ = 0xF008C000, 0                # serial line to the older cameras' second processor: +0 control, +4 out, +8 state, +C in
 TIMERS, TICKS_MS = 0xE1E01000, 12000   # six timers, 0x10 apart, 12 MHz: +0 control (bits 31:8 period, bit 1 ended), +4 count, +8 run
 LOOPS = 335                                                 # what a steady clock gives when the firmware measures its delay loop
 TICK_IRQ, VSYNC_IRQ, NO_IRQ = 4, 24, 0x1F
@@ -84,7 +86,7 @@ INPUT_CLOCK = 512                                        # Hz, 7-bit counter in 
 BUTTONS, SWITCHES = INPUTS + 0x310, INPUTS + 0x314       # both active low
 PLUGS = ("usb", "hdmi", "av", "vf2", "vf3", "vf4")       # stay connected unless a time is given
 MODE_LEVELS = (0xF2, 0xD8, 0xBF, 0xA5, 0x8B, 0x72, 0x59, 0x40, 0x27, 0x0D)       # mid-points of the dial's ladder
-I2C = 0xE1100000                                         # as Samsung's S3C block: +0 control, +4 start/stop, +0xC data
+I2C, I2C_IRQ = 0xE1100000, 11                                      # as Samsung's S3C block: +0 control, +4 start/stop, +0xC data
 CLOCK = INPUTS + 0x80                                    # date and time: +0 new value, +4 now, +0xC bits 0-1 set; seconds since 1970
 STATS = 0xF0050000                                       # metering: grids of contrast and brightness, written to RAM
 ENGINE, ENGINE_IRQ = 0xF0180000, 28                      # image processor: 8 channels, one hex digit each
@@ -99,6 +101,7 @@ TOUCH_IRQ = 18
 RING, RING_IRQS = 0xF01502F0, (100, 101)                 # two-phase encoder, bits 0 and 16
 SCALER = 0xF011A000                                      # two output sizes at +8 and +C, lines << 16 | columns
 IMAGE, VIDEO = 0xF0180300, 0xF0190070                    # image-processor output; display's live-view buffers
+DISPLAY, PALETTES, PALETTE_OF = 0xF0190000, 0xE0D00000, (8, 24)
 OVERLAY = (0xF0190130, 0xF0190250)                       # display's two 8-bit overlays, bottom one first
 SCREENS = (0xF00000, 0xF4B000, 0xF96000, 0xFE1000)       # 640x480, 8-bit palette index
 IO = ((0x70000000, 0x20000000), (0xA0000000, 0x10000000), (0xC0000000, 0x20B00000),
@@ -326,8 +329,52 @@ class Unplaced(KeyError):
     pass
 
 
+class Helper:
+    """The small second processor of the older cameras: keys, clock and battery, over a serial line. A message is a byte with its
+    type and number, data, and 0xA5 at the end. Each side sends back what it just got, and the helper asks for every next byte
+    with interrupt 0. Here it answers a request at once and holds its own news until the camera has taken the last answer."""
+    LONG = 1, 1, 1, 1, 1, 1, 5, 1, 5, 5, 5, 5, 1, 2, 1, 5         # length of the helper's messages with their first byte, per type
+
+    def __init__(self, m):
+        self.m, self.got, self.out, self.last, self.sending, self.waiting = m, [], 0, 0, [], []
+        self.log = []
+        self.asked = collections.Counter()
+
+    def next(self):
+        self.m.pending |= 1 << HELPER_IRQ
+
+    def send(self, head, data=()):
+        n = self.LONG[head >> 4]
+        body = [head, *data, 0, 0, 0, 0][:n]
+        self.waiting.append(body + [body[-1], 0xA5])
+        self.start()
+
+    def start(self):
+        if self.waiting and not self.sending and not self.got:
+            self.sending = self.waiting.pop(0)
+            self.out = self.sending.pop(0)
+            self.next()
+
+    def byte(self, v):
+        if self.sending:                                    # the camera sends back what it got
+            self.out = self.sending.pop(0)
+            return self.next()
+        self.out, self.last = self.last, v
+        self.got.append(v)
+        self.next()
+        if v in (0xA5, 0xFF) and len(self.got) > 2 and not self.got[-2]:
+            got, self.got = self.got[:-2], []
+            if v == 0xA5:
+                self.asked[got[0]] += 1
+                self.log.append((self.m.ms, bytes(got).hex()))
+                self.m.jobs.append((self.m.ms + 1, lambda: self.answer(got[0], got[1:])))
+
+    def answer(self, head, data):
+        self.send(0xF0 | head & 15)
+
+
 class XZ2:
-    def __init__(self, image, period=20000, live=False, kernel=None, start=0, model=san_models.XZ2):
+    def __init__(self, image, period=20000, live=False, kernel=None, model=san_models.XZ2):
         self.model, self.places = model, model["places"]
         kernel = kernel or {k: a for k, a in self.places.items() if a is not None}
         uc = self.uc = (LiveUc if live else Uc)(UC_ARCH_ARM, UC_MODE_ARM)
@@ -348,9 +395,13 @@ class XZ2:
         self.period, self.next, self.blocks = period, period, 0
         self.reg, self.first, self.repeat, self.guessed = {}, {}, {}, collections.Counter()
         self.movie = None                                   # the H.264 encoder
+        self.helper = Helper(self) if model["helper"] else None        # older cameras: second processor for keys and clock
         self.second, self.second_on = None, False              # the image stabiliser's processor
+        self.colours = bytearray(1024), bytearray(1024)     # colour tables of the two overlays
         self.panel = bytearray(256)                         # registers of the touch controller
-        self.chips = {0x30: lambda: self.backup, 8: lambda: self.panel}
+        self.chips = {model["clock"]["chip"]: lambda: self.backup}
+        if model["touch"]:
+            self.chips[8] = lambda: self.panel
         self.waits = self.ring_left = self.ring_at = 0
         self.loop = 0, 0                                    # register being read over and over, and how often
         self.ms, self.t0, self.laps = 0, [None] * 6, [0] * 6
@@ -376,6 +427,7 @@ class XZ2:
             ENGINE + 4: put(ENGINE + 4, 0), ENGINE + 0x400: put(ENGINE + 0x400, 0), STATS + 0x24: put(STATS + 0x24, 0),
             0xA0050004: put(0xA0050004, 4), 0xA0060004: put(0xA0060004, 4),     # focus and stabiliser drivers: idle
             0xA00E0420: 0,                                  # start bits, clear themselves
+            0xF0095804: put(0xF0095804, 4),                 # pulse outputs of the older cameras: done
             0xF0100598: lambda: self.reg.get(0xF0100598, 0) & ~0x3FF0000 | self.line() << 16,
             0xF010059C: lambda: self.line() << 16,
             0xF01005A0: lambda: self.line() << 16 | (self.ms * 60 // 1000 & 1) << 28,       # a movie picture lasts two refreshes
@@ -386,25 +438,30 @@ class XZ2:
         self.done, self.jobs = {ENGINE: 0, RESIZER: 0}, []  # finished channels; (ms, block) still running
         self.frame_t0, self.frames = 0, 0                   # above: long exposures always read as on their last frame
         self.jpegs, self.copies, self.encoded, self.photos, self.scaled = [], 0, [], [], []
+        self.i2c_byte, self.i2c_met = 0, collections.Counter()
         self.i2c, self.i2c_chip, self.i2c_at, self.backup = "idle", 0, 0, bytearray(256)        # chip at 0x30: remembers
         self.clock = 1356998400                             # date and time at power-on: 1 January 2013, always the same
         self.dial = 0                                       # rear-dial counts not yet read
         self.pins = [0xFFFFFFFF] * 16
         self.pins[5] &= ~(1 << 10)                          # high here means "never sleep"
-        self.restless = 0
+        self.restless, self.dead, self.off = 0, False, None
+        self.wired = None                                   # see int_lines()
         self.acknowledged, self.answered = 0, collections.Counter()           # for san_check.py: answered interrupts
         self.pending, self.irqs, self.idle, self.swi = 0, collections.Counter(), 0, 0
         self.tasks, self.started, self.fills, self.seen = {}, [], [], {}
-        self.bad, self.why, self.stop_reason, self.pc = None, None, "time limit", start
+        self.bad, self.why, self.stop_reason, self.pc = None, None, "time limit", model["start"]
         if live:
             threading.Thread(target=uc.watch, daemon=True).start()
             # Measured at start-up. A hiccup of the PC there made it 0 loops, and a delay of 0 loops takes 4 billion.
-            uc.hook_add(UC_HOOK_CODE, lambda uc, *_: uc.reg_write(A.UC_ARM_REG_R0, LOOPS), None, *[kernel["store delay loops"]] * 2)
+            uc.hook_add(UC_HOOK_CODE, lambda uc, *_: uc.reg_write(A.UC_ARM_REG_R0, LOOPS), None, *[kernel["store delay loops"]] * 2) if "store delay loops" in kernel else None
         else:
             uc.hook_add(UC_HOOK_BLOCK, self._block)
         uc.hook_add(UC_HOOK_INTR, self._exception)
         uc.hook_add(UC_HOOK_MEM_UNMAPPED, self._unmapped)
-        self.idle_at = kernel["wait for interrupt"]
+        # The older kernels have no sleep instruction; their idle task is a branch to itself, which is as good a sign.
+        self.idle_at = kernel["wait for interrupt"] + 4 if "wait for interrupt" in kernel else kernel.get("idle loop")
+        if "idle loop" in kernel:
+            uc.hook_add(UC_HOOK_CODE, self._wfi, None, *[kernel["idle loop"]] * 2)
         for name, fn in (("wait for interrupt", self._wfi), ("create task", self._cre), ("start task", self._sta)):
             if name in kernel:
                 uc.hook_add(UC_HOOK_CODE, fn, None, kernel[name], kernel[name])
@@ -414,7 +471,15 @@ class XZ2:
         if chip is not None:
             self.backup = chip
         t = time.gmtime(seconds)
-        self.backup[0xB:0x11] = bytes((t.tm_sec, t.tm_min, t.tm_hour, t.tm_mday, t.tm_mon << 3, t.tm_year - 2000))
+        clock = self.model["clock"]
+        if "since" in clock:                                # a counter of seconds since a year
+            self.clock = seconds - calendar.timegm((clock["since"], 1, 1, 0, 0, 0))
+            for at, v in clock["valid"].items():            # running, never without power, "date was set": no need to ask for it
+                self.backup[at] = v
+            return
+        for at, v in zip(clock["registers"], (t.tm_sec, t.tm_min, t.tm_hour, t.tm_mday - clock.get("from 0", 0),
+                                                 t.tm_mon - clock.get("from 0", 0) << clock["month shift"], t.tm_year - 2000)):
+            self.backup[at] = v
         self.clock = seconds
 
     # helpers
@@ -436,11 +501,27 @@ class XZ2:
 
     # interrupt controller
     def enabled(self):
+        if self.model["lines"]:
+            return sum(1 << n for i, n, _ in self.int_lines())
         return sum(self.reg.get(INTC + 0x24 + 4 * i, 0) << 32 * i for i in range(4))
 
     def active(self):
+        """Number of the interrupt that is served next."""
+        if self.model["lines"]:
+            waiting = self.pending and [(level, i, n) for i, n, level in self.int_lines() if self.pending >> n & 1]
+            return min(waiting)[2] if waiting else NO_IRQ
         p = self.pending & self.enabled()
         return next((i for i in range(128) if p >> i & 1), NO_IRQ)
+
+    def int_lines(self):
+        """The older cameras' interrupt controller has 32 lines, and the firmware chooses which of the 119 sources is on which.
+        +0 line to serve (0x3F none), +4 waiting lines, write 0 to a bit = acknowledge, +0xC enabled lines, +0x10 a byte of priority
+        for each line, 0 first, +0x30 a byte for each line with the number of its source. The numbers are the same as later."""
+        if self.wired is None:
+            on = self.reg.get(LINES + 0xC, 0)
+            at = lambda a, i: self.reg.get(LINES + a + (i & ~3), 0) >> 8 * (i & 3) & 0xFF
+            self.wired = [(i, at(0x30, i), at(0x10, i)) for i in range(32) if on >> i & 1]
+        return self.wired
 
     def now(self):
         """Time in 12 MHz counts: delivered ticks plus progress within the current one."""
@@ -495,10 +576,18 @@ class XZ2:
             raise Unplaced(f"'{name}' is not known in the {self.model['name']}'s firmware")
         return at
 
+    def hook(self, name, fn):
+        """Call fn where the firmware has this place. A camera without it goes without; report() lists those."""
+        at = self.places.get(name)
+        if at is not None:
+            self.uc.hook_add(UC_HOOK_CODE, fn, None, at, at)
+
     def chip(self, a):
         """The XZ-2's address of a register."""
-        block = self.model["moved"].get(a >> 16)
-        return a if block is None else block << 16 | a & 0xFFFF
+        moved = self.model["moved"]
+        if a >> 12 in moved:
+            return moved[a >> 12] << 12 | a & 0xFFF
+        return moved[a >> 16] << 16 | a & 0xFFFF if a >> 16 in moved else a
 
     # memory-mapped I/O
     def _read(self, uc, off, size, base):
@@ -509,9 +598,21 @@ class XZ2:
             n = self.active()
             self.answered[n] += 1
             return n
+        if self.model["lines"] and a in (LINES, LINES + 4):
+            if a == LINES:
+                n = self.active()
+                self.answered[n] += 1
+                return next((i for i, m, _ in self.int_lines() if m == n), 0x3F) | self.reg.get(a, 0) & ~0x3F
+            return sum(1 << i for i, n, _ in self.int_lines() if self.pending >> n & 1)
+        if self.model["older i2c"] and a in (I2C + 4, I2C + 8, I2C + 0x18, I2C + 0x20):
+            return self.i2c_older(a - I2C) & mask
         if a in self.fixed:
             v = self.fixed[a]
             return (v() if callable(v) else v) & mask
+        if self.helper and a == HELPER + 8:                 # bit 0 byte is out, bit 1 busy
+            return self.reg.get(HELPER, 0) == 0xC
+        if self.helper and a == HELPER + 12:
+            return self.helper.out
         if a == FILL + 0xE0:
             return 1
         if TIMERS <= a < TIMERS + 0x60 and not a & 3:
@@ -525,12 +626,16 @@ class XZ2:
             return 0
         if a & ~0xF00 == PINS + 0x90:                       # general-purpose pins: unconnected ones read high
             return self.pins[a >> 8 & 15] & mask
+        if a == PINS + 0x594 and self.model["lines"]:       # port 5 has more than 32
+            return self.pins[8] & mask
         if a == INPUTS + 0x144:
             t = self.ms * INPUT_CLOCK // 1000
             return (t % 128 << 16 | min(t, 0xFF)) & mask
         if a == I2C + 0xC and self.i2c == "read":
-            self.i2c_at = (self.i2c_at + 1) % 256
-            return self.chips[self.i2c_chip]()[self.i2c_at - 1] if self.i2c_chip in self.chips else 0
+            at = self.i2c_at
+            if not (self.i2c_chip == self.model["clock"]["chip"] and self.model["clock"].get("stays")):
+                self.i2c_at = (at + 1) % 256                # some chips give the same register again and again
+            return self.chips[self.i2c_chip]()[at] if self.i2c_chip in self.chips else 0
         if a == CLOCK + 4:
             return int(self.clock + self.ms / 1000) & mask
         if INPUTS <= a < INPUTS + 0x400:                    # buttons, clock and power inputs: hold still
@@ -555,15 +660,31 @@ class XZ2:
         a = self.chip(base + off)
         if a not in self.first:
             self.first[a] = "w", self.at_pc()
-        if INTC + 4 <= a < INTC + 0x14 and size == 4:       # write 0 to a bit = acknowledge
+        if a == self.loop[0]:                               # it is being used, not waited for
+            self.loop = a, 0
+        if a >> 8 == LINES >> 8 and self.model["lines"]:
+            self.wired = None
+            if a == LINES + 4:
+                for i, n, _ in self.int_lines():
+                    if not v >> i & 1:
+                        self.acknowledged |= 1 << n
+                        self.pending &= ~(1 << n)
+        elif INTC + 4 <= a < INTC + 0x14 and size == 4:     # write 0 to a bit = acknowledge
             self.acknowledged |= (~v & 0xFFFFFFFF) << 8 * (a - INTC - 4)
             self.pending &= ~((~v & 0xFFFFFFFF) << 8 * (a - INTC - 4))
+        elif self.model["older i2c"] and a >> 8 == I2C >> 8:
+            self.i2c_older(a - I2C, v)
         elif TIMERS <= a < TIMERS + 0x60 and not a & 3:
             n, field = (a - TIMERS) >> 4, a & 15
             if field == 8:
                 self.t0[n], self.laps[n] = (self.now(), 0) if v & 1 else (None, 0)
+            elif field == 0 and v & 1:                      # bit 0: run (the older ones' way for short waits)
+                self.t0[n], self.laps[n] = self.now(), 0
             elif field == 0 and not v & 2:
                 self.laps[n] = self.timer(n)[1]
+        elif a == HELPER and self.helper:                   # 7 receive, 0xC send what is in +4, 4 rest
+            if v == 0xC:
+                self.helper.byte(self.reg.get(HELPER + 4, 0) & 0xFF)
         elif a == CODEC + 4 and v == 1:                     # start: mode bit 3 set = decode
             self._jpeg() if self.reg.get(CODEC, 0) & 8 else self._encode()
         elif a == COPY + 0x4000 and v & 1 and self.model["chip"] == "EV7":          # a second copy engine: blocks of words, and a rest
@@ -580,6 +701,10 @@ class XZ2:
                 ctypes.memmove(self.host + dst, self.host + src, n)
                 self.copies += 1
             self.pending |= 1 << COPY_IRQ
+        elif a & ~0x3FF == PALETTES:                # 256 colours: alpha, Y, signed Cb, signed Cr; +8 of the display picks the overlay
+            for i, shift in enumerate(PALETTE_OF):
+                if self.reg.get(DISPLAY + 8, 0) >> shift & 0xF or self.model["older display"]:
+                    struct.pack_into("<I", self.colours[i], a & 0x3FC, v)
         elif a == ENGINE + 0x18:                    # writing 0 to a bit clears it
             self.done[ENGINE] &= v
         elif a == RESIZER + 0x28:
@@ -619,6 +744,9 @@ class XZ2:
         elif a == INPUTS + 0x1C0:                   # rear-dial counter: bit 0 = take a reading, then recentre
             v = v & 0xFF00FFFE | (0x7F + self.dial & 0xFF) << 16
             self.dial = 0
+        elif a == INPUTS + 0x400 and v == 0x10 and self.model["lines"]:       # the power controller of the older cameras: off
+            self.dead, self.off = True, self.off or self.ms
+            self._halt("off")
         elif INPUTS + 0x300 <= a <= INPUTS + 0x30C:         # event latches: writing a 1 clears the bit
             v = self.reg.get(a, 0) & ~v
         elif a == FILL + 0x70 and v == 0 and self.reg.get(a) == 1:
@@ -629,6 +757,29 @@ class XZ2:
             if dst + n <= RAM:
                 ctypes.memmove(self.host + dst, struct.pack("<I", pat) * (n // 4), n)
         self.reg[a] = v
+
+    def i2c_older(self, a, v=None):
+        """The older cameras' I2C block, laid out like the one in NEC's V850: +4 data, +8 control (1 stop, 2 start, 4 acknowledge,
+        0x20 take the next byte), +0x18 status (4: the other side acknowledged), +0x20 flags. Interrupt after every byte and stop."""
+        if v is None:
+            return {4: self.i2c_byte, 8: self.reg.get(I2C + 8, 0) & ~0x23, 0x18: 4, 0x20: self.reg.get(I2C + 0x20, 0) & ~0x80}[a]
+        if a == 8 and v & 1:
+            self.i2c = "idle"
+        elif a == 8 and v & 2:
+            self.i2c = "address"
+        if a == 8 and v & 0x20 and self.i2c == "read":
+            self.i2c_byte = self.chips[self.i2c_chip]()[self.i2c_at] if self.i2c_chip in self.chips else 0
+            self.i2c_at = (self.i2c_at + (not self.model["clock"].get("stays"))) % 256
+        elif a == 4 and self.i2c == "address":
+            self.i2c_chip, self.i2c = v & 0xFE, "read" if v & 1 else "register"
+            self.i2c_met[self.i2c_chip] += 1
+        elif a == 4 and self.i2c == "register":
+            self.i2c, self.i2c_at = "write", v & 0xFF
+        elif a == 4 and self.i2c == "write":
+            self.chip_write(self.i2c_chip, self.i2c_at, v & 0xFF)
+            self.i2c_at = (self.i2c_at + 1) % 256
+        if a == 4 or a == 8 and v & 0x20:
+            self.pending |= 1 << I2C_IRQ
 
     def ev7_channels(self):
         """EV7 has no registers that say which channels may interrupt. The start bits name the channels just as well."""
@@ -675,6 +826,9 @@ class XZ2:
                     continue
                 pic["to"].append(dst)
                 size = min(pitch // 2, round(h * pic["size"][0] / pic["size"][1] / 16) * 16), h
+                full = self.reg.get(SCALER + 8, 0)
+                if pic["size"] == (640, 480) and full >> 16 == h and (full & 0xFFFF) * 2 == pitch:
+                    size = pitch // 2, h                    # drawings for a 4:3 screen, stretched to the 720 columns it is fed with
                 if size[0] < 16:                            # not a picture
                     continue
                 out = resize_ycbycr(pic["pixels"], pic["size"], size)
@@ -796,7 +950,8 @@ class XZ2:
                 self.on_jpeg(data[:data.find(b"\xff\xd9") + 2])
                 self.picture(dst, (w, h), line)
                 self.decoded = self.ms
-                if dst + h * pitch * 4 <= RAM:              # otherwise a ring of lines, read by the resizer as it goes
+                # If the resizer is set to read there, only a few lines are in memory at a time, in a ring; the rest would overwrite other things
+                if self.reg.get(RESIZER + 0x540, 0) != self.reg.get(JPEG, 0) and dst + h * pitch * 4 <= RAM:
                     for y in range(h):
                         ctypes.memmove(self.host + dst + y * pitch * 4, line[y * w * 2:(y + 1) * w * 2], w * 2)
                 note["ok"] = True
@@ -848,6 +1003,8 @@ class XZ2:
         self.uc.reg_write(A.UC_ARM_REG_CPSR, (c & ~0x3F) | 0x80 | mode)
         self.uc.reg_write(A.UC_ARM_REG_SPSR, c)
         self.uc.reg_write(A.UC_ARM_REG_LR, ret)
+        if self.model["vectors"]:                           # the older ones: the ROM's vectors jump through a table in RAM
+            return self.word(self.model["vectors"] + {0x08: 4, 0x18: 0x14}[vector])
         return vector
 
     def finish_jobs(self):
@@ -868,6 +1025,9 @@ class XZ2:
         return self._enter(0x12, 0x18, pc + 4)
 
     def run(self, seconds, max_blocks=0, until_ms=float("inf")):
+        if self.dead:                                       # switched off: time passes, nothing happens
+            self.ms = int(until_ms) if until_ms < 1 << 40 else self.ms + int(seconds * 1000)
+            return
         t, uc, pc = time.time(), self.uc, self.pc
         while time.time() - t < seconds and self.ms < until_ms and not (max_blocks and self.blocks >= max_blocks):
             self.why = None
@@ -875,7 +1035,7 @@ class XZ2:
                 uc.emu_start(pc, 0xFFFFFFF0)
             except UcError as e:
                 pc = uc.reg_read(A.UC_ARM_REG_PC)
-                op = self.word(pc) if pc < RAM else 0
+                op = self.word(pc) if any(a <= pc < a + RAM for a in (0, *self.model["windows"])) else 0
                 if op & 0xFFFF0FFF == 0xEE100F50:           # TCM size register: 4 KB + 4 KB assumed
                     uc.reg_write(A.UC_ARM_REG_R0 + (op >> 12 & 15), 3 << 18 | 3 << 6)
                     pc += 4
@@ -883,15 +1043,20 @@ class XZ2:
                 if op & 0xFFFF0FFF == 0xEE090F11:           # TCM placement: already mapped above
                     pc += 4
                     continue
+                if pc in range(0xE0000000, 0xF0000000):     # the older ones end in code of the power controller, not in the update file
+                    self.dead, self.off = True, self.ms
+                    return
                 self.stop_reason = f"{e} at 0x{pc:08X}" + (f", address 0x{self.bad[0]:08X}" if self.bad else "")
                 break
             pc = uc.reg_read(A.UC_ARM_REG_PC)
+            if self.dead:
+                return
             if self.why == ("exception", 2):
                 self.swi += 1
                 pc = self._enter(0x13, 0x08, pc)
             elif self.why in ("tick", "wfi") or self.live and self.why is None:
                 if self.why == "wfi":
-                    pc = self.idle_at + 4
+                    pc = self.idle_at
                     if self.active() != NO_IRQ and self.restless < 100:      # no sleep while an interrupt is waiting
                         self.restless += 1
                         pc = self.interrupt(pc)
@@ -948,27 +1113,34 @@ class XZ2:
         }
 
 
+def blank_flash(model, records):
+    """{partition: contents} of a new camera."""
+    parts = {p: bytearray(b"\xff") * (n * 512) for p, n in Camera.SECTORS.items()}
+    part, sectors = model["internal"]                       # a chip of its own in some cameras
+    parts.setdefault(part, bytearray(b"\xff") * (sectors * 512))
+    for (part, at), data in zip(model["resources"], records):
+        parts[part][at * 512:at * 512 + len(data)] = data
+    parts[0x68][0x1F800:0x1F808] = struct.pack("<4sI", b"NAND", 1)
+    for p in model.get("zeros", ()):                        # not erased but zero, or it waits for its maker's computer
+        parts[p][:] = bytes(len(parts[p]))
+    return parts
+
+
 class Camera(XZ2):
     """XZ2 plus flash. Partition codes are the firmware's; sizes other than 0x67's 0x1C0 are assumed."""
     SECTORS = {0x64: 0x6000, 0x65: 0x100, 0x66: 0x8000, 0x67: 0x200, 0x68: 0x100, 0x69: 0x40000,
                0x6A: 0x100, 0x6B: 0x100, 0x6C: 0x100, 0x6D: 0x100}
-    ND1_AT, ND2_AT = 0xA000, 0x18600                        # sectors in partition 0x69; the second differs, see san_models.py
 
     def __init__(self, image, nd1, nd2, parts=None, start_mode=None, **kw):
         super().__init__(image, **kw)
         if parts is None:
-            parts = {p: bytearray(b"\xff") * (n * 512) for p, n in self.SECTORS.items()}
-            for at, data in ((self.ND1_AT, nd1), (self.model["nd2 sector"], nd2)):
-                parts[0x69][at * 512:at * 512 + len(data)] = data
-            parts[0x68][0x1F800:0x1F808] = struct.pack("<4sI", b"NAND", 1)
+            parts = blank_flash(self.model, (nd1, nd2))
         self.parts, self.flash_log, self.start_mode = parts, [], start_mode
-        self.READ, self.WRITE, self.SIZE, self.IOCTL = (self.place("flash " + n) for n in ("read", "write", "size", "query"))
-        self.CAL = self.place("flash copy")
-        self.uc.mem_write(self.CAL, bytes(parts[0x68]))
-        self.uc.mem_write(self.CAL + 0x20000, bytes(parts[0x6C]))
-        self.uc.mem_write(self.place("factory copy"), bytes(parts[0x67][:0x1C0 * 512]))
-        for at in (self.READ, self.WRITE, self.SIZE, self.IOCTL, *(self.place(f"flash {i}") for i in range(1, 9))):      # open, close, sync...
-            self.uc.hook_add(UC_HOOK_CODE, self._flash, None, at, at)
+        self.READ, self.WRITE, self.SIZE, self.IOCTL = (self.places["flash " + n] for n in ("read", "write", "size", "query"))
+        for part, count, at in self.model["preloaded"]:
+            self.uc.mem_write(at, bytes(parts[part][:count * 512]))
+        for name in ("read", "write", "size", "query", *map(str, range(1, 9))):      # open, close, sync...
+            self.hook("flash " + name, self._flash)
         if start_mode is not None:
             self.uc.hook_add(UC_HOOK_CODE, self._start, None, *[self.place("first message")] * 2)
 
@@ -979,11 +1151,17 @@ class Camera(XZ2):
 
     def _flash(self, uc, at, size, _):
         dev, part, start, count = (self.r(i) for i in range(4))
-        if dev not in (0x62, 0x63):
+        if self.model["flash"] == "devices":                # every partition is a device: shift the arguments
+            if dev not in range(0x63, 0x6E):
+                return
+            dev, part, start, buf, count = 0x62, dev, part, start, count
+        elif dev not in (0x62, 0x63):
             return
+        else:
+            buf = self.word(uc.reg_read(A.UC_ARM_REG_SP))
         ok = 1
         if at in (self.READ, self.WRITE):
-            buf, data = self.word(uc.reg_read(A.UC_ARM_REG_SP)), self.parts.get(part)
+            data = self.parts.get(part)
             lo, hi = start * 512, (start + count) * 512
             ok = int(data is not None and hi <= len(data))
             if ok and at == self.READ:
@@ -994,8 +1172,10 @@ class Camera(XZ2):
                                    "partition": hex(part), "sector": hex(start), "count": count})
         elif at == self.SIZE:
             uc.mem_write(start, struct.pack("<I", self.SECTORS.get(part, 0)))
+        elif at == self.IOCTL and start == 0x2000:         # blocks, pages in a block, sectors in a page, bytes in a sector
+            uc.mem_write(buf, struct.pack("<4I", self.SECTORS.get(part, 0) // 256, 64, 4, 512))
         elif at == self.IOCTL and part in (0x2001, 0x2003):  # sector size; address of the preloaded copy
-            uc.mem_write(start, struct.pack("<I", 512 if part == 0x2001 else self.CAL))
+            uc.mem_write(start, struct.pack("<I", 512 if part == 0x2001 else self.model["preloaded"][0][2]))
         uc.reg_write(A.UC_ARM_REG_R0, ok)
         uc.reg_write(A.UC_ARM_REG_PC, self.lr())
 
@@ -1245,9 +1425,9 @@ class Television:
         self.bits, self.ack, self.after = [], False, "idle"
         self.memory = self.edid()
         m.fixed[HDMI + 0xC] = lambda: self.on
-        m.fixed[DDC] = lambda: self.lines()
+        m.fixed[DDC] = lambda: self.wires()
 
-    def lines(self):
+    def wires(self):
         v = self.m.reg.get(DDC, 0)
         return v & ~0x300 | (v >> 4 & 1) << 8 | (v >> 5 & self.out & 1) << 9
 
@@ -1428,32 +1608,45 @@ class LabCamera(Camera):
         self.raw_column, self.bases, self.small = 0, {}, (None, None)
         self.exposures, self.sensor_regs = [], {}
         self.metered, self.shot, self.taken, self.planned = self.LEVEL, 0, 0, None          # light in live view; sixths of a stop the next and the last photo are off
-        self.zoom_at, self.focus_at, self.focus_seen = 427, 60, 0               # parked, as after a normal power-off
+        zoom = self.model["zoom"]
+        self.zoom_at, self.focus_at, self.focus_seen = zoom["parked"], 60, 0    # as after a normal power-off
+        self.ZOOM_STOPS, self.ZOOM_VANE, self.ZOOM_SPEED = zoom["stops"], zoom["vane"], zoom["speed"]
+        self.drive, self.zoom_irq = None, zoom.get("interrupt", ZOOM_IRQ)
+        self.hook("zoom drive", self._zoom_drive)
+        self._replace(self.places.get("power chip read"), "power chip", self._power_chip_read)
+        self._replace(self.places.get("power chip write"), "power chip", self._power_chip_write)
+        # settings for the image sensor, sent bit by bit: thousands of accesses, and nobody listens
+        self._replace(self.places.get("sensor serial"), "sensor serial", lambda: 0)
+        for name in ("lens start", "lens start 2", "lens park", "lens park 2"):         # cameras whose lens is not modelled yet: it is always fine
+            self._replace(self.places.get(name), "lens", lambda: 0)
         if lens:
-            self.uc.hook_add(UC_HOOK_CODE, self._focus_sensor, None, *[self.place("focus sensor")] * 2)
+            self.hook("focus sensor", self._focus_sensor)
         self.card, self.lens = card, lens
         self.sounds, self.playing, self.played = [], False, 0.0
         self.off = None                                     # when the main task began its power-off sequence
-        self.uc.hook_add(UC_HOOK_CODE, lambda *_: setattr(self, "off", self.off or self.ms), None, *[self.place("power off")] * 2)
+        self.hook("power off", lambda *_: setattr(self, "off", self.off or self.ms))
         self.usb, self.tv, self.finder = UsbCore(self), Television(self), Viewfinder(self)
         self.i2c_ports = [I2cPort(self, I2C + i) for i in (0, 0x400)] if self.model["chip"] == "EV7" else []
         self.shift = ShiftMotors(self, self.model["shift motors"]) if "shift motors" in self.model else None
         if self.shift:
             self.fixed[self.model["shift sensors"]] = self.shift.light
         self.mode(2)                                        # dial at P
-        self.internal = Store(self, "internal memory", self.parts[0x69], INTERNAL)
+        part, sectors = self.model["internal"]
+        self.internal = Store(self, "internal memory", self.parts[part], sectors)
         if self.internal.data[510:512] != b"\x55\xaa":
-            blank_fat(INTERNAL, 0x37, 32, 4, b"FAT12   ", 4, self.internal.data)          # as the firmware formats it
-        for name in ("1", "2", "read", "write", "3", "4", "5", "6", "size"):
-            self._replace(self.place("internal " + name), "internal memory", getattr(self.internal, name, None) or (lambda: 1))
+            blank_fat(sectors, 0x37, 32, 4, b"FAT12   ", 4, self.internal.data)          # as the firmware formats it
+        for name in ("1", "2", "read", "write", "fill", "3", "4", "5", "6", "size", "query"):
+            self._replace(self.places.get("internal " + name), "internal memory", getattr(self.internal, name, None) or (lambda: 1))
         self.fixed[0xF00A3004] = lambda: int(self.card is None)             # card-detect switch
         if card is not None:
             slot = Store(self, "card", card, len(card) // 512)
             self.card_log = slot.log
             for name in ("1", "read", "write", "fill", "2", "size", "3", "query"):
-                self._replace(self.place("card " + name), "card", getattr(slot, name, None) or (lambda: 1))
+                self._replace(self.places["card " + name], "card", getattr(slot, name, None) or (lambda: 1))
 
     def _replace(self, at, name, fn):
+        if at is None:
+            return
         def hook(uc, a, size, _):
             self.standins[name] += 1
             uc.reg_write(A.UC_ARM_REG_R0, fn() & 0xFFFFFFFF)
@@ -1484,8 +1677,9 @@ class LabCamera(Camera):
             self.at(at_ms + (hold_ms or 120), self.hold, name, False)
 
     def _read(self, uc, off, size, base):
-        if base + off >> 12 == USB >> 12:
-            return self.reg.get(base + off, 0)
+        a = self.chip(base + off)
+        if a >> 12 == USB >> 12:
+            return self.reg.get(a, 0)
         return super()._read(uc, off, size, base)
 
     def _write(self, uc, off, size, v, base):
@@ -1596,7 +1790,7 @@ class LabCamera(Camera):
             if self.movie:
                 self.movie.frame()
             self.pending |= sum(1 << n for n in self.model["frame interrupts"])                 # frame start; time to send the sensor its new gain
-        if self.frame_ms in (2, 3) and self.reg.get(ENGINE):                # live view: once per frame
+        if self.frame_ms in (2, 3) and self.engine_on():                # live view: once per frame
             self.finish((ENGINE, RESIZER)[self.frame_ms - 2])
 
     def _audio(self):
@@ -1632,35 +1826,53 @@ class LabCamera(Camera):
             self.reg[AUDIO + 0x80] = self.reg.get(AUDIO + 0x80, 0) | 1 << 20
             self.pending |= 1 << AUDIO_IRQ
 
-    ZOOM_STOPS, ZOOM_VANE = (390, 1800), (947, 1053)        # encoder counts; the upper stop is a guess
     FOCUS_HOME = 0                                          # focus sensor covered at or below this position
 
     def _barrel(self):
         """The lens itself. A DC motor on two half-bridges moves the zoom between its end stops, giving one encoder
         pulse per count; a vane covers the zoom sensor over part of the travel, and another the focus sensor."""
         # a stopped pulse timer holds its output high, which is how the firmware asks for full drive
-        side = [self.reg.get(ZOOM_MOTOR + i, 0) >> 8 & 0xFF if self.reg.get(ZOOM_MOTOR + i + 4, 0) & 1 else 0xFF for i in (0, 0x10)]
+        side = self.drive or [self.reg.get(ZOOM_MOTOR + i, 0) >> 8 & 0xFF if self.reg.get(ZOOM_MOTOR + i + 4, 0) & 1 else 0xFF for i in (0, 0x10)]
         self.wheel = max(-1, min(1, self.wheel + (side[0] - side[1]) / 255 * self.ZOOM_SPEED)) if side[0] != side[1] else 0     # equal = brake
-        if abs(self.wheel) >= 1 and not self.pending >> ZOOM_IRQ & 1:       # never lose a pulse still being served
+        if abs(self.wheel) >= 1 and not self.pending >> self.zoom_irq & 1:  # never lose a pulse still being served
             step = 1 if self.wheel > 0 else -1
             self.wheel -= step
             if self.ZOOM_STOPS[0] <= self.zoom_at + step <= self.ZOOM_STOPS[1]:
                 self.zoom_at += step
-                self.pending |= 1 << ZOOM_IRQ
+                self.pending |= 1 << self.zoom_irq
         covered = self.ZOOM_VANE[0] <= self.zoom_at <= self.ZOOM_VANE[1]
         self.fixed[0xF01502CC] = 0x0C000800 if covered else 0x01000800
+
+    def _zoom_drive(self, *_):
+        """Some cameras have a motor chip that takes serial commands. Its driver is told r0: 0 stop, 1 or 2 direction, r1: percent."""
+        way, power = self.r(0), min(100, self.r(1)) * 255 // 100
+        self.drive = [power if way == 1 else 0, power if way == 2 else 0]
+
+    def _power_chip_read(self):
+        """Register r0 of the power supply and clock chip of the older cameras, to the byte at r1. They talk to it bit by bit
+        over four pins, so this is done where the firmware asks for a register."""
+        at, clock = self.r(0) & 0xFF, self.model["clock"]["registers"]
+        value = int(self.clock + self.ms / 1000).to_bytes(8, "little")[at - clock[0]] if at in clock else self.backup[at]
+        self.uc.mem_write(self.r(1), bytes((value,)))
+        return 0
+
+    def _power_chip_write(self):
+        at, value, clock = self.r(0) & 0xFF, self.r(1) & 0xFF, self.model["clock"]
+        self.backup[at] = value
+        if at == clock["set"][0] and value & clock["set"][1]:                 # the clock starts with what was written to it
+            self.clock = int.from_bytes(bytes(self.backup[i] for i in clock["registers"]), "little") - self.ms / 1000
+        return 0
 
     def _focus_sensor(self, *_):
         """Called as the firmware reads the sensor. The stepper has no feedback, so its steps are taken from the
         firmware's own count; where it re-labels a position (a jump), the lens has not moved."""
-        at = struct.unpack("<i", self.uc.mem_read(self.place("focus position"), 4))[0]
+        at = self.var("focus position")
         if abs(at - self.focus_seen) < 60:
             self.focus_at += at - self.focus_seen
         self.focus_seen = at
-        port, bit = self.model["focus pin"]
-        self.pins[port] = self.pins[port] & ~(1 << bit) if self.focus_at <= self.FOCUS_HOME else self.pins[port] | 1 << bit
+        port, bit, *high = self.model["focus pin"]          # a third item: high when covered
+        self.pins[port] = self.pins[port] | 1 << bit if (self.focus_at <= self.FOCUS_HOME) == bool(high) else self.pins[port] & ~(1 << bit)
 
-    ZOOM_SPEED = 1.0                                        # encoder pulses per millisecond at full drive, a guess
     PICTURE = None                                          # an image file to photograph instead of the test chart
     SCENE = 1500.0                                          # brightness reading per millisecond of exposure
     FOCUS_AT, SHARP = 1050, 40                              # stepper position of the subject; peak width
@@ -1704,7 +1916,7 @@ class LabCamera(Camera):
         time = self.exposures.pop(0) if len(self.exposures) > self.SENSOR_DELAY else self.exposures[0]
         light = self.SCENE * time * self.aperture() * self.sensor_gain()
         self.metered, light = light, min(0xFFFF, light)
-        away = (struct.unpack("<i", self.uc.mem_read(self.place("focus position"), 4))[0] - self.FOCUS_AT) / self.SHARP
+        away = (self.var("focus position") - self.FOCUS_AT) / self.SHARP
         for at, v in ((0xC0, 0x100 + 0xF00 / (1 + away * away)), (0xD0, light)):
             dst, n = self.reg.get(STATS + at, 0) * 4 % RAM, (self.reg.get(STATS + at + 4, 0) & 0xFFFF) * 4
             if dst and 0 < n <= 0x4000 and dst + n <= RAM:
@@ -1721,11 +1933,15 @@ class LabCamera(Camera):
             bar = b"\0\x80" * (160 * 15)
             return bar + self.movie_picture(160, 90)().tobytes() + bar
 
+    def engine_on(self):
+        """Some channel of the image processor is started."""
+        return any(self.reg.get(ENGINE + i) for i in (0, 4, 8, 12))
+
     def _picture(self):
         """What the lens sees: PICTURE, or colour bars, a grey ramp and a moving marker. It goes into the buffers the image processor was given."""
         h, pitch = self.reg.get(IMAGE + 0x10, 0), self.reg.get(IMAGE + 0x14, 0) * 4
         bufs = [self.reg.get(IMAGE + 0x80 + 4 * i, 0) for i in range(4)]
-        if not self.reg.get(0xF0180000) or self.reg.get(VIDEO, 0) not in bufs:      # processor off, or not on display
+        if not self.engine_on() or self.reg.get(VIDEO, 0) not in bufs:      # processor off, or not on display
             return
         if not (0 < h <= 1080 and 0 < pitch <= 8192):
             return
@@ -1909,7 +2125,6 @@ def chart(n, h, shift, sixths=0):
     return rows[0] * cut + rows[1] * (h - cut)
 
 
-INTERNAL = 0xA000                                           # sectors, 20 MB: flash map entry 8, the user area
 
 
 def blank_fat(sectors, start, per_cluster, fat_sectors, kind, code, data=None):
@@ -1973,22 +2188,53 @@ def card_files(disk):
     return dict(walk(bytes(disk[root:data]), ""))
 
 
-def palette(m=None):
-    """256 (r, g, b, a). From the firmware's own table once it has loaded one: alpha, Y, signed Cb, signed Cr.
-    Before that, arbitrary colours."""
-    at = m and m.places["palettes"] and m.word(m.places["palettes"])
-    if not at:
+def palette(m=None, overlay=0):
+    """256 (r, g, b, a), as the firmware has loaded them into the display. Before that, arbitrary colours."""
+    if m and m.model["older display"] and any(m.colours[0]):
+        return older_palette(m, overlay)
+    if not m or not any(m.colours[overlay]):
         return [(40 + i * 47 % 200, 40 + i * 83 % 200, 40 + i * 29 % 200, 255 if i else 0) for i in range(256)]
     out = []
-    for alpha, y, cb, cr in struct.iter_unpack("BBbb", m.uc.mem_read(at, 1024)):
+    for alpha, y, cb, cr in struct.iter_unpack("BBbb", m.colours[overlay]):
         rgb = y + 1.402 * cr, y - 0.344 * cb - 0.714 * cr, y + 1.772 * cb
         out.append(tuple(min(255, max(0, round(c))) for c in rgb) + (alpha,))
     return out
 
 
+def older_palette(m, overlay):
+    """The older display has one table of Y, signed Cb, signed Cr for both overlays, a bit per colour and overlay for "solid"
+    (+0x600, +0x620), and for the others a share of 0 to 15 in +0x200."""
+    out, at = [], lambda a: m.reg.get(DISPLAY + a, 0)
+    for i, (y, cb, cr) in enumerate(struct.iter_unpack("Bbbx", m.colours[0])):
+        rgb = y + 1.402 * cr, y - 0.344 * cb - 0.714 * cr, y + 1.772 * cb
+        solid = at(0x600 + 0x20 * overlay + i // 32 * 4) >> i % 32 & 1
+        out.append(tuple(min(255, max(0, round(c))) for c in rgb) + (255 if solid else (at(0x200 + i // 8 * 4) >> i % 8 * 4 & 15) * 17,))
+    return out
+
+
+def older_snapshot(m):
+    """The same for the display of the older cameras: picture at +0x20, overlays of 240 lines at +0xA0 and +0xD0."""
+    reg, size = lambda a: m.reg.get(DISPLAY + a, 0), m.model["panel"]
+    box = 0, 0, *size
+    if getattr(m, "off", None):
+        return size, (0, 0), b"", [], [], box
+    src, pitch, view, layers = reg(0x20) * 4 % RAM, reg(0x30) * 4, b"", []
+    wide = min(720, pitch // 2)
+    if src and 640 <= pitch <= 8192:
+        view = m.lines(src, wide * 2, 480, pitch)
+    for n, at in ((1, 0xD0), (0, 0xA0)):                    # the bottom one first
+        if reg(at) and 80 <= reg(at + 0x10) <= 512:
+            w = min(360, reg(at + 0x10) * 4)                # half the 720 columns of the picture; lines are 368 long in memory
+            layers.append((n, (w, 240, m.lines(reg(at) * 4 % RAM, w, 240, reg(at + 0x10) * 4))))
+    return size, (wide, 480), view, [d for _, d in layers], [palette(m, n) for n, _ in layers], box
+
+
 def snapshot(m):
     """Copies of everything the output in use shows, for render(). Cheap enough to take many times a second."""
-    h, pitch, size = 480, m.reg.get(VIDEO + 0x10, 0) * 4, (720, 480)
+    if m.model["older display"]:
+        return older_snapshot(m)
+    W, H = m.model["panel"]
+    h, pitch, size = 480, m.reg.get(VIDEO + 0x10, 0) * 4, (W, H)
     if m.reg.get(VIDEO, 0) in [m.reg.get(IMAGE + 0x80 + 4 * i, 0) for i in range(4)]:
         h = min(1080, m.reg.get(IMAGE + 0x10, 0) or 480)    # live view; its height depends on the output in use
     if pitch == 1920 * 2:
@@ -1996,23 +2242,30 @@ def snapshot(m):
     box = 0, 0, *size
     if m.reg.get(VIDEO + 0xF0, 0) == 0x12027F:              # the camera's own screen: 640 x 480 positions from (18, 8) on
         (x, w), (y, n) = ((m.reg.get(VIDEO + i, 0) >> 16, m.reg.get(VIDEO + i, 0) & 0xFFFF) for i in (0x30, 0x34))
-        size = 720, 480
-        box = max(0, round((x - 18) * 1.125)), max(0, y - 8), min(720, round((x - 17 + w) * 1.125)), min(480, y - 9 + n)
+        box = max(0, round((x - 18) * W / 640)), max(0, y - 8), min(W, round((x - 17 + w) * W / 640)), min(H, y - 9 + n)
+    if min(box[2] - box[0], box[3] - box[1]) <= 0:
+        box = 0, 0, *size
+    # how many of the columns are shown: positions on the screen x horizontal step (0x400 = 1)
+    wide = round(((m.reg.get(VIDEO + 0x30, 0) & 0xFFFF) + 1) * (m.reg.get(VIDEO + 0x38, 0) & 0xFFFF) / 0x400)
+    wide = wide // 2 * 2 if 160 <= wide < pitch // 2 else pitch // 2
     src, view, layers = m.reg.get(VIDEO, 0) * 4 % RAM, b"", []
     if getattr(m, "off", None):
         return size, (0, 0), b"", [], [], box
     if src and 0 < pitch <= 8192:
-        view = ctypes.string_at(m.host + src, pitch * h)
+        view = m.lines(src, wide * 2, h, pitch)
     for reg in OVERLAY:
         at = m.reg.get(reg, 0) * 4 % RAM
         if at:
-            layers.append(ctypes.string_at(m.host + at, 640 * 480))
-    return size, (pitch // 2, h), view, layers, palette(m), box
+            step, w, n = m.reg.get(reg + 0x10, 0) * 4, (m.reg.get(reg + 0x30, 0) & 0xFFFF) + 1, m.reg.get(reg + 0x34, 0) & 0xFFFF
+            if not (step in range(160, 2049) and 160 <= w <= step and 120 <= n <= 1080):
+                step, w, n = 640, 640, 480
+            layers.append((w, n, m.lines(at, w, n, step)))
+    return size, (wide, h), view, layers, [palette(m, i) for i in range(len(layers))], box
 
 
 def render(shot):
-    """What the output in use shows, as a picture: the camera's picture in its window, with both 640x480 overlays stretched across everything.
-    720x480 for the 3:2 panel; a television's 1920x1080 is reduced to 1280x720."""
+    """What the output in use shows, as a picture: the camera's picture in its window, with both overlays stretched across everything.
+    720x480 for the XZ-2's 3:2 panel, 640x480 for a 4:3 one; a television's 1920x1080 is reduced to 1280x720."""
     from PIL import Image
     size, (w, h), raw, layers, colours, box = shot
     view = Image.new("RGB", size)
@@ -2021,9 +2274,9 @@ def render(shot):
         planes = [Image.frombytes("L", wh, data) for wh, data in
                   (((w, h), raw[0::2]), ((w // 2, h), raw[1::4]), ((w // 2, h), raw[3::4]))]
         view.paste(Image.merge("YCbCr", [p.resize(window) for p in planes]).convert("RGB"), box[:2])
-    flat, alpha = [c for q in colours for c in q[:3]], [q[3] for q in colours]
-    for data in layers:
-        layer = Image.frombytes("P", (640, 480), data)
+    for (w, h, data), table in zip(layers, colours):
+        flat, alpha = [c for q in table for c in q[:3]], [q[3] for q in table]
+        layer = Image.frombytes("P", (w, h), data)
         layer.putpalette(flat)
         view.paste(layer.convert("RGB").resize(size), (0, 0), layer.point(alpha, "L").resize(size))
     return view
@@ -2044,8 +2297,8 @@ def save_bmp(path, pixels, colours, width=640, height=480):
 
 
 def set_up(camera, run=lambda m, ms: m.run(3600, until_ms=m.ms + ms), close=lambda m: None):
-    """What a new owner does: switch on, off, and on again, choose English, and set the date and home city. Then what the
-    factory did: Menu > Reset. Without it some settings are bare zeros (movies at 60 pictures a second and without sound,
+    """What a new owner does, as in the camera's table: switch on, choose English, set the date and home city. Then what the
+    factory did with an XZ-2: Menu > Reset. Without it some settings are bare zeros (movies at 60 pictures a second and without sound,
     picture mode Vivid). camera() gives a camera that starts with what the one before left in its memories. True if it worked."""
     def off():
         m.press("power", m.ms + 1, 150)
@@ -2055,21 +2308,22 @@ def set_up(camera, run=lambda m, ms: m.run(3600, until_ms=m.ms + ms), close=lamb
         close(m)
 
     m = camera()
-    run(m, 8000)                                            # the camera writes its factory settings
-    off()
-    m = camera()
-    started, answered = m.model["set-up waits"]
-    run(m, started)
-    for key in ("ok", *("up", "right") * 4, "up", "ok", "ok"):
-        m.press(key, m.ms + 10)
-        run(m, answered if key == "ok" else 550)
-    run(m, 3500)
-    for key, wait in (("menu", 2500), ("ok", 700), ("down", 700), ("ok", 900), ("ok", 900), ("up", 700), ("ok", 2500), ("menu", 1000)):
-        m.press(key, m.ms + 10)
-        run(m, wait)
+    for i, day in enumerate(m.model["set-up"]):
+        if i:
+            off()
+            m = camera()
+        for step in day.split():
+            key, _, wait = step.partition(":")
+            if key.isdigit():
+                run(m, int(key))
+            else:
+                m.press(key, m.ms + 10)
+                run(m, int(wait or 550))
     done = m.places["movie size"] is None or m.word(m.places["movie size"] & ~3) >> 8 * (m.places["movie size"] & 3) & 0xFF == 1
     off()
-    return done and bool(m.backup[0xA] & 2)
+    clock = m.model["clock"]
+    m.backup[clock["kept"][0]] |= clock["kept"][1]          # assumed: the chip's own "power was never lost" bit
+    return done and bool(m.backup[clock["set"][0]] & clock["set"][1])
 
 
 def main():
@@ -2090,7 +2344,7 @@ def main():
     ap.add_argument("--picture", metavar="FILE", help="photograph this image instead of the test chart, e.g. images/bird.png")
     ap.add_argument("--jammed-lens", action="store_true", help="the zoom motor does not turn")
     ap.add_argument("--real-sensor", action="store_true", help="leave out the sensor stand-in")
-    names = [*san_models.XZ2["controls"], *(p for p in PLUGS if p not in san_models.XZ2["controls"]), "vf-button"]
+    names = [*dict.fromkeys(n for c in san_models.MODELS for n in c["controls"]), "hdmi", "vf2", "vf3", "vf4", "vf-button"]
     ap.add_argument("--press", action="append", default=[], metavar="CONTROL@MS[+HOLD]", help="use a control at a camera time in ms, e.g. menu@3000, half@2000+4500 (repeatable). "
                          "Names: " + ", ".join(names) + "; also mode:0-9, dial:N, ring:N")
     a = ap.parse_args()

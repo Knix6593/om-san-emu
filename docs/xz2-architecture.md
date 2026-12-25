@@ -155,6 +155,31 @@ Playback zoom cuts its piece from that 1984 x 1488 copy: resizer source address,
   microphone is 440.0 Hz in the voice memo the camera saves (48 kHz, 8-bit).
 - Assumed: after a one-time sound ends, the engine keeps interrupting; the firmware stops it after eight blocks.
 
+## Sleep
+
+After 60 seconds without a key the firmware goes to sleep by itself; seen in the emulator, not on a camera. It takes the same way as a power-off
+(0x621A7C, then the power controller at 0x80000000), but leaves other wake-up conditions behind:
+
+| Register | Power-off | Sleep | Meaning |
+|---|---|---|---|
+| 0x80000188 | 0x400 | 0x718C63 | which buttons switch the chip on again: playback only, or all of the matrix |
+| 0x80000288 | 0x400 | 0xC0718C63 | the same buttons, with two more bits |
+| 0x80000210 | 0 | 1 | not known |
+| 0x8000011C | not written | 0x960000 | probably a timer: 150 in the upper half, 5 minutes if it counts in steps of 2 s. The manual gives 5 minutes from sleep to off |
+
+So sleep is not a waiting loop: the chip is switched off and a key starts the program again. **The emulator does not model the waking.** It treats sleep as
+off, and the camera has to be switched on again. How the program recognises such a start is not known.
+
+Pin 5.10 high means "never sleep". The program also knows the names of test files on the card, `NOSLEEP.OLY` and `SLEEP1.OLY` among them
+(0xA844B0; also `IMAGER`, `BATLIFE`, `NONAIL`, `NODIST`, `AUDIOADJ`). What they do was not traced.
+
+## Wireless
+
+The XZ-2 has no radio of its own; everything goes through special SD cards. The program has code or menu texts for two kinds, neither of which is modelled or tested:
+
+- **FlashAir** ("Connection to Smartphone", "SSID Setting"): `\SD_WLAN\CONFIG` on the card, with the entries `APPSSID`, `APPMODE`, `CIPATH` and `LOCK`.
+- **Eye-Fi**: files in an `EYEFI` folder, by which camera and card exchange requests and answers.
+
 ## USB
 - 0xE1000000 is a Synopsys DesignWare core in device mode with DMA, laid out as in Linux's `dwc2` driver. Interrupts 52,
   55 and 59 all lead to 0xB7918; event reader 0xB7A34; SETUP reader 0xB7D84. Interrupts are used for reset, speed, suspend
