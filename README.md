@@ -1,20 +1,27 @@
-# om-san-emu
+# So... What's This?
 
-Emulator for Olympus cameras that are designed/produced by Sanyo (maker_code: `SAN`, firmware files named `SAN_E_…`).
-Modelled around the **Olympus XZ-2, firmware 1.3**, as the base architecture. It runs the camera's own main program on a
-PC, from reset, with the hardware around it modelled in Python. No firmware is included: you bring the update file.
+om-san-emu is an Emulator for Olympus cameras that are designed/produced by Sanyo (maker_code: `SAN`, firmware files named `SAN_E_…`).
+Modeled around the **Olympus XZ-2, firmware 1.3**, as the base architecture. It runs the camera's own main program on a
+PC, from reset, with the hardware around it modelled in Python.
 
-Not related to flatpanda's [om-emu](https://github.com/flatpanda/om-emu), which does this for the cameras with an MN10300
-processor.
+This emulator is made as part of a research effort on non MN103 Olympus/OM System Cameras. After discovering that the XZ-2 was not
+using MN103, rather an ARM-based CPU, there is a new research gap to be explored in the current OM Custom Firmware space. After much
+deliberation, I decided to create this emulator in hopes of exploring the custom firmware possibilities of the XZ-2 and encouraging
+other people to build mods for the small subset of Sanyo-designed Olympus Cameras.
+
 
 ![The camera window](docs/img/gui.png)
 
 *The XZ-2 in the window. The picture is a test chart, because there is no image sensor. Menus, icons, file handling and
 exposure numbers come from the firmware.*
 
-## What works today
+The Emulator primarily targets Olympus cameras with the Sanyo EV series of processors, with 7 generations of it being covered in
+this emulator (EV1-EV7). A handful of Sanyo SX Series equipped cameras were also brought in as comparisons, but only one, the SX8,
+can be feasibly intergrated to this emulator.
 
-Only the XZ-2 has most of its functions emulated. The others start and can be operated, but take no photos yet.
+## Current state of the Emulator
+
+Only the XZ-2 has most of its functions emulated. The others cameras can boot and have interactable menus, but take no photos yet.
 
 | Camera | Chip | Update file | Status |
 |---|---|---|---|
