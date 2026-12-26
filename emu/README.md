@@ -40,28 +40,32 @@ The names that start with `xz2_` are from when there was only one camera. They s
 the ISO bracket, the light of the flash, noise and depth of field, digital stabilisation of movies, face detection, MTP, printing,
 writing to the camera over USB, HDMI copy protection, accessories other than viewfinders.
 
-## The program for Windows
+## Building the program
 
-`om-san-emu.exe` is one file that needs no installation, no Python and no internet. You still need your own firmware file
-([FIRMWARE.md](../FIRMWARE.md)). Two ways to get it:
+Everybody builds their own; there is none to download. You need Python 3, on Windows from [python.org](https://www.python.org/downloads/), and once the internet.
 
-- **Download** it from the [releases page](https://github.com/Knix6593/om-san-emu/releases), if one is there. GitHub builds it from
-  this source with `.github/workflows/windows.yml`.
-- **Build** it: with Python 3 from [python.org](https://www.python.org/downloads/) installed, double-click `packaging/build_exe.bat`. The result is
-  `dist\om-san-emu.exe`. Only the build needs the internet. It asks whether to include movies.
+| System | Start |
+|---|---|
+| Windows | double-click `build.bat` |
+| Linux, macOS | `./build.sh` |
 
-It is not signed, so Windows may show "Windows protected your PC" (More info > Run anyway), and some virus scanners distrust
-programs packed this way. If it stops working, look in `errors.txt` in the settings folder (File menu).
+It asks whether to include movies; `--movies` or `--plain` answers beforehand. Everything it downloads goes into `.venv` in the same folder, so your own Python
+stays as it is. The script tries the program before it says "Done". The result is `dist/om-san-emu` (`.exe` on Windows): one file without installation that
+needs neither Python nor the internet. Copy it wherever you like. After an update of the source, build again.
+
+- **Debian, Ubuntu:** first `sudo apt install python3-tk python3-venv`
+- **macOS:** not tried yet.
+- **Windows** may warn about a program that is not signed (More info > Run anyway), and some virus scanners distrust programs packed this way.
+- If the program stops working, look in `errors.txt` in the settings folder (File menu).
 
 ### Movies need FFmpeg, which is not included
 
-The camera has a chip for H.264; here [PyAV](https://github.com/PyAV-Org/PyAV) with FFmpeg and x264 stands in for it. None of that is in this repository
-or in the `.exe` that GitHub builds. Without it everything else works and the movie button does nothing. To add it:
+The camera has a chip for H.264; here [PyAV](https://github.com/PyAV-Org/PyAV) with FFmpeg and x264 stands in for it. None of that is in this repository.
+Without it everything else works and the movie button does nothing. To add it:
 
-- **For the `.exe`:** answer Y when `packaging/build_exe.bat` asks, or run `packaging\build_exe.bat movies`. It downloads the package from pypi.org and puts it into
-  your own `.exe`. Keep that one to yourself: FFmpeg is built there under version 3 of the GPL, while this project and Unicorn are
-  under version 2 only. Building it for yourself, or running from source, is not affected.
-- **For running from source:** `py -m pip install -r requirements-movies.txt`
+- **In your program:** answer y when the build asks. **Keep such a program to yourself:** FFmpeg is built there under version 3 of the GPL, while this project and
+  Unicorn are under version 2 only. Building it for yourself, or running from source, is not affected.
+- **When running from source:** `py -m pip install -r requirements-movies.txt`
 
 ## Running from source
 
@@ -79,7 +83,7 @@ specific to a version.
 py emu/camera_gui.py
 ```
 
-or start `om-san-emu.exe`. Choose the update file when it asks. The first start takes about 30 seconds, because the
+or start the program you built. Choose the update file when it asks. The first start takes about 30 seconds, because the
 camera goes through its own first-time setup: language, date and home city, then Menu > Reset on some models. After that it starts in a few seconds.
 The window shows only the controls that the camera has. Each camera keeps its own settings, memory and card.
 

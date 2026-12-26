@@ -1,0 +1,31 @@
+# Checks that the build script works. The programs are thrown away: everybody builds their own, see README.md
+name: Build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ["emu/**", "packaging/**", "requirements*.txt", "build.*", ".github/workflows/build.yml"]
+  pull_request:
+    paths: ["emu/**", "packaging/**", "requirements*.txt", "build.*", ".github/workflows/build.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: windows-latest, script: .\build.bat --plain}
+          - {os: windows-latest, script: .\build.bat --movies}
+          - {os: ubuntu-latest, script: xvfb-run -a ./build.sh --plain}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: ${{ matrix.script }}

@@ -1,4 +1,4 @@
-# PyInstaller recipe for a single-file program. From the main folder:  pyinstaller packaging/om-san-emu.spec
+# PyInstaller recipe for a single-file program. From the main folder:  py packaging/build.py
 import glob
 import importlib.util
 import os
@@ -9,7 +9,7 @@ lib = os.path.join(os.path.dirname(importlib.util.find_spec("unicorn").origin), 
 emulator = [f for f in glob.glob(os.path.join(lib, "*")) if f.endswith((".dll", ".dylib")) or ".so" in f]
 assert emulator, "the Unicorn library was not found"
 
-# FFmpeg comes in only when asked for, even if it is installed: OM_SAN_EMU_MOVIES=1 (build_exe.bat asks)
+# FFmpeg comes in only when asked for, even if it is installed: OM_SAN_EMU_MOVIES=1 (build.py sets it)
 movies = os.environ.get("OM_SAN_EMU_MOVIES") == "1"
 assert not movies or importlib.util.find_spec("av"), "for movies:  pip install -r requirements-movies.txt"
 

@@ -31,10 +31,15 @@ The [user guide](emu/README.md#what-works-on-the-xz-2) has the full list for the
 
 ## Quick start
 
-**On Windows:** get `om-san-emu.exe` from the [releases](https://github.com/Knix6593/om-san-emu/releases), if there is one. It needs no Python. Or
-install Python 3 and double-click `packaging/build_exe.bat` to build it. Start it and choose your update file.
+You need Python 3 and your own [update file](FIRMWARE.md). There is no ready-made program to download; you build your own, which takes a few minutes:
 
-**From source,** with Python 3 (type `python3` instead of `py` on Linux and macOS):
+- **Windows:** double-click `build.bat`
+- **Linux, macOS:** `./build.sh`
+
+It asks whether to include movies, because that needs FFmpeg, which is not part of this project. The result is one file in `dist` that runs
+without Python and without the internet.
+
+To run it from source instead (type `python3` instead of `py` on Linux and macOS):
 
 ```
 py -m pip install -r requirements.txt
@@ -60,7 +65,7 @@ See [the guide](emu/README.md#checking-changes).
 | `emu/` | the emulator: the window, the hardware model, one address table per camera, the debugger, patches and the regression check |
 | `tools/` | programs that compare the firmware of two or more cameras: `san_survey.py` for a first look, `san_port.py` to find addresses, `san_generations.py` for what chips have in common |
 | `docs/` | what is known about the firmware and hardware, with an [index](docs/README.md) |
-| `packaging/` | the Windows program |
+| `build.bat`, `build.sh`, `packaging/` | build your own program: starters, the build script and its recipe |
 | `FIRMWARE.md` | the update files, where they fit and their checksums |
 
 ## Documentation
@@ -95,4 +100,4 @@ part of this repository.
 ## Licence
 
 Code and documentation: [GPL-2.0](LICENSE). The screenshots show the camera's own interface, for illustration, and are not covered by it.
-An `.exe` that includes FFmpeg must not be passed on; [the guide](emu/README.md#movies-need-ffmpeg-which-is-not-included) says why.
+A program built with FFmpeg must not be passed on; [the guide](emu/README.md#movies-need-ffmpeg-which-is-not-included) says why.
