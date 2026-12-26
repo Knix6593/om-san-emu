@@ -13,7 +13,7 @@ permissions:
 jobs:
   build:
     runs-on: windows-latest
-    steps:
+    steps:                                                  # without FFmpeg, so that the result can be passed on
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
@@ -27,6 +27,7 @@ jobs:
           if (-not $p.WaitForExit(120000)) { $p.Kill(); throw "It did not finish" }
           if ($p.ExitCode -ne 0) { Get-Content "$HOME/.om-san-emu/errors.txt" -ErrorAction Ignore; throw "Exit code $($p.ExitCode)" }
           Get-Content "$HOME/.om-san-emu/self-test.txt"
+          if (-not (Select-String -Quiet "without movies" "$HOME/.om-san-emu/self-test.txt")) { throw "FFmpeg is in the program" }
           Get-FileHash dist/om-san-emu.exe
       - uses: actions/upload-artifact@v4
         with:

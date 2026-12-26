@@ -42,8 +42,10 @@ numbers come from the firmware.*
 | Movies | Full HD and HD at 30 pictures a second with sound: recording to MOV files, playback with pause, wind and rewind |
 | Exposure | Shutter time, aperture, sensitivity and the grey filter make photos, movies and live view lighter or darker |
 | Accessory port | VF-2, VF-3 and VF-4 viewfinders |
+| Power | Falls asleep after a minute, any button wakes it, off after 5 minutes of sleep; holding playback switches it on without the lens |
+| Movies | Full HD and smaller, recording and playback. Needs [an extra package](#movies-need-ffmpeg-which-is-not-included) |
 
-**Not done:** waking from sleep (after a minute without a key the camera goes to sleep, which counts as off here), the Wi-Fi SD cards
+**Not done:** the Wi-Fi SD cards
 FlashAir and Eye-Fi, the effect of colour settings and art filters on the picture, noise and depth of field, digital stabilisation of movies, JPEG Edit (its result stays black
 or unchanged), MTP, printing, writing to the camera over USB, HDMI copy protection,
 accessories other than viewfinders.
@@ -56,10 +58,19 @@ accessories other than viewfinders.
 - **Download** it from the [releases page](https://github.com/Knix6593/om-san-emu/releases), if one is there. GitHub builds it from
   this source with `.github/workflows/windows.yml`.
 - **Build** it: with Python 3 from [python.org](https://www.python.org/downloads/) installed, double-click `build_exe.bat`. The result is
-  `dist\om-san-emu.exe`. Only the build needs the internet.
+  `dist\om-san-emu.exe`. Only the build needs the internet. It asks whether to include movies.
 
 It is not signed, so Windows may show "Windows protected your PC" (More info > Run anyway), and some virus scanners distrust
 programs packed this way. If it stops working, look in `errors.txt` in the settings folder (File menu).
+
+### Movies need FFmpeg, which is not included
+
+The camera has a chip for H.264; here [PyAV](https://github.com/PyAV-Org/PyAV) with FFmpeg and x264 stands in for it. None of that is in this repository
+or in the `.exe` that GitHub builds. Without it everything else works and the movie button does nothing. To add it:
+
+- **For the `.exe`:** answer Y when `build_exe.bat` asks, or run `build_exe.bat movies`. It downloads the package from pypi.org and puts it into
+  your own `.exe`. Keep that one to yourself, see [Licence](#licence).
+- **For running from source:** `py -m pip install -r requirements-movies.txt`
 
 ## You need your own firmware
 
@@ -98,7 +109,9 @@ The window shows only the controls that the camera has. Each camera keeps its ow
 - **Shutter:** a click focuses and shoots. Right-click and hold only focuses.
 - **Touch screen:** click the camera's screen to tap it, and drag to swipe.
 - **Dials:** turn them with the mouse wheel. On the mode dial you can also click a mode.
-- **Movies:** click the red button to start and to stop. In playback, OK plays and pauses, left and right wind.
+- **Sleep:** after a minute without a key the camera sleeps with its lens out. Any button wakes it; after 5 minutes it switches off. When off, hold P for a
+  second to look at pictures without the lens coming out.
+- **Movies** (if included): click the red button to start and to stop. In playback, OK plays and pauses, left and right wind.
 - **Panel on the right:** front controls, cables, viewfinder, card, what is in front of the lens (colour bars or a bird, light, distance), and saving your photos.
 - **If it gets stuck,** take out the battery and switch it on again.
 
@@ -169,7 +182,8 @@ py san_port.py XZ2.bin OTHER.bin          where everything the emulator needs is
 
 `san_check.py` runs every camera through start and menus, and the XZ-2 also through photo, movie, touch and mode changes. These runs are identical every
 time, so screens, files, flash writes and register use are compared with `golden.json`. Then it checks in real time that photos show
-their scene, movies decode completely and play at the right pace, and the camera keeps up. After every run it looks for signs of
+their scene, movies decode completely and play at the right pace, the camera falls asleep and wakes,
+and it keeps up. After every run it looks for signs of
 trouble, such as interrupts nobody answers. It takes about 45 minutes for all five, half of it for the XZ-10's first-time setup; give it the files you have.
 
 ```
@@ -193,7 +207,7 @@ This work was done with AI assistance: Claude, by Anthropic, wrote the code and 
 
 ## Plans
 
-1. Start and menus on the older cameras: mju 7000, mju 1060, FE-370, SP-550UZ, SP-310, C-5060WZ
+1. Start and menus on the older cameras: mju 1060, FE-370, SP-550UZ, SP-310, C-5060WZ
 2. Then each camera's own functions: photos, movies, lens, live view
 3. A firmware from outside this group, to see how far the design carries
 4. JPEG Edit, and what the colour settings do
@@ -208,12 +222,13 @@ This work was done with AI assistance: Claude, by Anthropic, wrote the code and 
   a close relative
 - [om-firmware-index](https://github.com/Knix6593/om-firmware-index): the list of update files
 - [Unicorn Engine](https://www.unicorn-engine.org/): the CPU emulator
-- [PyAV](https://github.com/PyAV-Org/PyAV), with [FFmpeg](https://ffmpeg.org/) and [x264](https://www.videolan.org/developers/x264.html): H.264 for movies
+- [PyAV](https://github.com/PyAV-Org/PyAV), with [FFmpeg](https://ffmpeg.org/) and [x264](https://www.videolan.org/developers/x264.html): H.264 for movies, if you install them
 
 ## Licence
 
 Code and documentation: [GPL-2.0](LICENSE). Olympus and other product names belong to their owners. The screenshots
 show the camera's own interface, for illustration, and are not covered by this licence.
 
-`om-san-emu.exe` also contains the libraries that come with PyAV. FFmpeg is built there under version 3 of the GPL, while
-this project and Unicorn are under version 2 only. Do not pass the .exe on until that is settled; running from source is not affected.
+The `.exe` that GitHub builds contains Python, Unicorn, NumPy and Pillow, but no FFmpeg. If you build one with movies, it contains the libraries that come
+with PyAV as well. FFmpeg is built there under version 3 of the GPL, while this project and Unicorn are under version 2 only, so do not pass that .exe
+on. Building it for yourself, or running from source, is not affected.

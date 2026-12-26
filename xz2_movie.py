@@ -23,10 +23,13 @@ Command 9 starts at the beginning of the ring and every command 5 asks for the n
 The buffers are those of the display, which follows the decoder by itself. Here all pictures go into the first one.
 
 The compression is done by x264, by way of PyAV, so the pictures are real but not bit for bit those of the camera.
+PyAV is optional (requirements-movies.txt). Without it available() is False and the movie button is ignored.
 """
 import concurrent.futures
 import ctypes
 import fractions
+import functools
+import importlib.util
 import struct
 
 import numpy as np
@@ -34,6 +37,12 @@ import numpy as np
 BASE, IRQ = 0xF00C0000, 50
 WORKER = concurrent.futures.ThreadPoolExecutor(1)            # one: x264 takes the pictures of a movie one after the other
 ANSWERS = {0x2001: 0x8000, 0xA001: 0x8000, 0x4001: 0x8000, 0x69: 0x20, 0x11: 0x10, 9: 8, 5: 4}
+
+
+@functools.lru_cache(1)
+def available():
+    """Whether PyAV is there. It is not part of this project and is only needed for movies."""
+    return importlib.util.find_spec("av") is not None
 
 
 class Encoder:

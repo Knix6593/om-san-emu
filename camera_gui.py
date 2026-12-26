@@ -31,7 +31,7 @@ import san_models
 import xz2_boot as x
 import xz2_sound
 
-VERSION = "0.10"
+VERSION = "0.11"
 SOURCE = "https://github.com/Knix6593/om-san-emu"
 HERE = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))        # inside the .exe, or this folder
 HOME = os.path.join(os.path.expanduser("~"), ".om-san-emu")
@@ -151,7 +151,8 @@ class Runner:
         self.pipe, self.m, self.plugged, self.has_card, self.mode = pipe, None, {}, True, 2
         self.light, self.focus, self.picture, self.down, self.quit = 1500.0, 1050, None, {}, False
         self.trouble, self.streaming, self.heard, self.last, self.sent, self.usb_said, self.speed = None, False, 0, None, 0.0, 0, (time.perf_counter(), 0)
-        self.post = post
+        self.post, self.last_one, self.slept = post, None, 0.0      # the camera that was switched off last, and when
+        self.clicked = None, 0
         self.rows, self.asleep, self.did = collections.deque(maxlen=180), 0.0, []
         self.tell("state", "loading")
         try:
@@ -183,8 +184,8 @@ class Runner:
             if what not in ("button", "shutter", "turn", "ring", "battery", "touch"):
                 self.command(what, *a)
 
-    def camera(self):
-        m = self.m = x.LabCamera(self.image, *self.nd, parts=self.parts, card=self.card, live=True, model=self.model)
+    def camera(self, woken=None):
+        m = self.m = x.LabCamera(self.image, *self.nd, parts=self.parts, card=self.card, live=True, model=self.model, woken=woken)
         self.parts = m.parts
         m.set_date(calendar.timegm(time.localtime()), self.backup)
         self.last, self.usb_said, self.start, self.speed = None, 0, time.perf_counter(), (time.perf_counter(), 0)
@@ -208,9 +209,14 @@ class Runner:
     def tell(self, *what):
         self.post.send(*what)
 
-    def power_on(self):
-        self.tell("state", "on")
-        m = self.camera()
+    def power_on(self, how="power"):
+        """how: the control that switches it on, or "timer" when it has slept too long; the firmware then switches it off for good."""
+        if how != "timer":
+            self.tell("state", "on")
+        left = self.last_one.left if self.last_one and self.last_one.left and self.last_one.left["asleep"] else None
+        m = self.camera((left, how) if left or how != "power" else None)
+        # playback must be held for a second, or the firmware switches off again; from sleep a click is made long enough
+        self.last_one, self.down[how] = None, 1400 if left and how == "play" else 0
         if not self.has_card:
             m.card = None
         m.mode(self.mode)
@@ -222,11 +228,17 @@ class Runner:
         self.scene()
 
     def power_off(self):
-        self.m.uc.going = False
-        self.m = None
-        self.tell("state", "saving")
+        m, self.m = self.m, None
+        m.uc.going = False
+        asleep = bool(m.left and m.left["asleep"])
+        self.last_one, self.slept = m, time.perf_counter()
+        if not asleep:
+            self.tell("state", "saving")
         save_state(self.model, self.nd, self.parts, self.card, self.backup)
-        self.tell("state", "off")
+        self.tell("state", "asleep" if asleep else "off")
+
+    def wakes(self, name):
+        return self.last_one.wakes(name) if self.last_one and self.last_one.left else name == "power"
 
     def scene(self):
         self.m.SCENE, self.m.FOCUS_AT, self.m.PICTURE = self.light, self.focus, self.picture
@@ -245,15 +257,23 @@ class Runner:
         elif what == "button":
             name, on = a
             if m is None:
-                if name == "power" and on:
-                    self.power_on()
+                if on and self.wakes(name):
+                    self.clicked = name, time.perf_counter()
+                    self.power_on(name)
             elif on:
                 self.down[name] = m.ms
                 m.hold(name)
+            elif name == self.clicked[0]:                   # it switched the camera on: held as long as on the PC, starting it included
+                held = (time.perf_counter() - self.clicked[1]) * 1000
+                m.at(max(m.ms, self.down.get(name, 0) + 130, round(held)), m.hold, name, False)
+                self.clicked = None, 0
             else:                                           # quick clicks must still be long enough to be noticed
                 m.at(max(m.ms, self.down.get(name, 0) + 130), m.hold, name, False)
         elif what == "shutter":                             # one press: focus first, then all the way down
-            if m and a[0]:
+            if not m and a[0] and self.wakes("half"):       # it wakes the camera and does no more
+                self.power_on("half")
+                self.m.at(200, self.m.hold, "half", False)
+            elif m and a[0]:
                 self.down["shutter"] = m.ms
                 m.hold("half")
                 m.at(m.ms + 700, m.hold, "shutter", True)
@@ -339,7 +359,7 @@ class Runner:
                 self.tell("stream", 0, 0, b"")
             elif data:
                 self.tell("sound", rate, channels, bytes(data))
-        trouble = m.movie and (m.movie.error or m.movie.lost and "this PC is too slow for some of the movie's pictures; they were left out")
+        trouble = m.no_movies and "this copy was made without FFmpeg, so the movie button does nothing. The README says how to add it" or m.movie and (m.movie.error or m.movie.lost and "this PC is too slow for some of the movie's pictures; they were left out")
         if trouble and trouble != self.trouble:
             self.tell("log", f"Movie: {trouble}")
         self.trouble = trouble
@@ -381,6 +401,9 @@ class Runner:
             if m is None:
                 if self.quit:
                     return
+                left = self.last_one.left if self.last_one else None
+                if left and left["asleep"] and time.perf_counter() - self.slept > left["seconds"]:
+                    self.power_on("timer")
                 continue
             m.run(2, until_ms=m.ms + 10)
             if m.stop_reason != "time limit":
@@ -514,7 +537,7 @@ class Window:
     def help(self):
         from tkinter import messagebox
         messagebox.showinfo("Keyboard and mouse", "The same on every camera; what this one does not have does nothing.\n\n"
-                            "Arrow keys, Enter = OK, Esc = MENU\nP = playback, I = INFO or help, R = movie, 1 = Fn1, 2 = Fn2\n"
+                            "Arrow keys, Enter = OK, Esc = MENU\nP = playback (held for a second it switches the XZ-2 on), I = INFO or help, R = movie, 1 = Fn1, 2 = Fn2\n"
                             "Space = shutter, F = focus only\n+ and - = zoom, [ and ] = rear dial\n\n"
                             "Shutter: click to focus and shoot, right-click and hold to focus only.\n"
                             "Screen: the mouse is your finger, tap or swipe as on the real one.\n"
@@ -599,8 +622,8 @@ class Window:
     def changed(self, state, detail=""):
         self.state = state
         text = {"loading": "Reading the firmware...", "first": "Setting up the camera for the first time...",
-                "saving": "Saving...", "off": "Switched off\nClick the power button", "on": "Starting..."}.get(state)
-        if state in ("saving", "off"):
+                "saving": "Saving...", "off": "Switched off\nClick the power button", "asleep": "Asleep\nPress any button", "on": "Starting..."}.get(state)
+        if state in ("saving", "off", "asleep"):
             self.c.itemconfig(self.picture, image="")
             self.photo = None
             self.speed.config(text="")
@@ -1023,8 +1046,11 @@ def test_child(pipe):
         import xz2_image, xz2_movie, xz2_stabiliser      # not needed at the start: are they in the package?
         frame = xz2_image.develop(xz2_image.sensor_frame(*x.scene(None)))
         pipe.send(f"raw picture developed: {frame.shape[1] // 2} x {frame.shape[0]}; {xz2_stabiliser.__name__} found")
-        size, picture = xz2_movie.test()
-        pipe.send(f"movie picture encoded to {size} bytes and decoded to {picture}")
+        if xz2_movie.available():
+            size, picture = xz2_movie.test()
+            pipe.send(f"movie picture encoded to {size} bytes and decoded to {picture}")
+        else:
+            pipe.send("without movies: FFmpeg is not included")
         sound = xz2_sound.Stream(48000, 2)
         sound.write(bytes(960))
         sound.close()

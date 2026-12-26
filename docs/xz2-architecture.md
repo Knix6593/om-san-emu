@@ -157,18 +157,24 @@ Playback zoom cuts its piece from that 1984 x 1488 copy: resizer source address,
 
 ## Sleep
 
-After 60 seconds without a key the firmware goes to sleep by itself; seen in the emulator, not on a camera. It takes the same way as a power-off
-(0x621A7C, then the power controller at 0x80000000), but leaves other wake-up conditions behind:
+After 60 seconds without a key the firmware goes to sleep by itself. It takes the same way as a power-off (0x621A7C, then 0x10 to 0x80000400, which cuts
+the main power), but leaves the lens out and other wake-up conditions behind. Seen in the emulator, not on a camera:
 
 | Register | Power-off | Sleep | Meaning |
 |---|---|---|---|
-| 0x80000188 | 0x400 | 0x718C63 | which buttons switch the chip on again: playback only, or all of the matrix |
-| 0x80000288 | 0x400 | 0xC0718C63 | the same buttons, with two more bits |
-| 0x80000210 | 0 | 1 | not known |
-| 0x8000011C | not written | 0x960000 | probably a timer: 150 in the upper half, 5 minutes if it counts in steps of 2 s. The manual gives 5 minutes from sleep to off |
+| 0x80000188 | 0x400 | 0x718C63 | buttons that switch the chip on again: playback only, or all of the matrix |
+| 0x8000028C | 0x600 | 0x439620 | the same for switches, from bit 8 on in the order of 0x80000314: USB and power, or also half shutter, Fn1, Fn2, movie button, lever. Bit 5: timer |
+| 0x8000011C | not written | 0x960000 | the timer: 150 in the upper half, 5 minutes if it counts in steps of 2 s. The manual gives 5 minutes from sleep to off |
+| 0x80000210 | 0 | 1 | seems to mean "the lens is still out": with it the next start leaves the lens alone, without it the lens looks for its position |
 
-So sleep is not a waiting loop: the chip is switched off and a key starts the program again. **The emulator does not model the waking.** It treats sleep as
-off, and the camera has to be switched on again. How the program recognises such a start is not known.
+So sleep is not a waiting loop: a key starts the program from the beginning. At its start it reads what woke it:
+
+- 0x80000308 has the button, 0x8000030C the switch, both with the bits of the table above. The key's code is then in the first message to the main task.
+- Bit 5 of 0x8000030C is the timer. The first message has cause 0x22; the firmware pulls the lens in and switches off for good, without showing anything.
+- Playback counts only if it is held for about half a second (0x58F8D0), otherwise the camera switches off again. When off this is the way to look at pictures without the lens
+  coming out. After sleep the emulator's window makes a click long enough; whether a real camera asks for that too is not known.
+
+The emulator keeps these registers and the lens position (`LabCamera.fall_asleep`, `wake_up`) and starts the program anew. Only the XZ-2 does this so far.
 
 Pin 5.10 high means "never sleep". The program also knows the names of test files on the card, `NOSLEEP.OLY` and `SLEEP1.OLY` among them
 (0xA844B0; also `IMAGER`, `BATLIFE`, `NONAIL`, `NODIST`, `AUDIOADJ`). What they do was not traced.

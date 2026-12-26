@@ -9,13 +9,17 @@ lib = os.path.join(os.path.dirname(importlib.util.find_spec("unicorn").origin), 
 emulator = [f for f in glob.glob(os.path.join(lib, "*")) if f.endswith((".dll", ".dylib")) or ".so" in f]
 assert emulator, "the Unicorn library was not found"
 
+# FFmpeg comes in only when asked for, even if it is installed: OM_SAN_EMU_MOVIES=1 (build_exe.bat asks)
+movies = os.environ.get("OM_SAN_EMU_MOVIES") == "1"
+assert not movies or importlib.util.find_spec("av"), "for movies:  pip install -r requirements-movies.txt"
+
 a = Analysis(
     [os.path.join(top, "camera_gui.py")],
     pathex=[top],
     binaries=[(f, "unicorn/lib") for f in emulator],
     datas=[(os.path.join(SPECPATH, "icon.png"), "packaging"), (os.path.join(top, "images", "bird.png"), "images"), (os.path.join(top, "LICENSE"), ".")],
-    hiddenimports=["san_controls", "san_models", "san_probe", "xz2_image", "xz2_movie", "xz2_sound", "xz2_stabiliser", "PIL._tkinter_finder"] + collect_submodules("unicorn") + collect_submodules("av"),
-    excludes=["capstone", "setuptools", "pkg_resources"],
+    hiddenimports=["san_controls", "san_models", "san_probe", "xz2_image", "xz2_movie", "xz2_sound", "xz2_stabiliser", "PIL._tkinter_finder"] + collect_submodules("unicorn") + (collect_submodules("av") if movies else []),
+    excludes=["capstone", "setuptools", "pkg_resources"] + ([] if movies else ["av"]),
 )
 exe = EXE(
     PYZ(a.pure), a.scripts, a.binaries, a.datas,

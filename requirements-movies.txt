@@ -1,0 +1,2 @@
+# Only for recording and playing movies. PyAV comes with FFmpeg and x264, which are under the GPL version 3 there.
+av

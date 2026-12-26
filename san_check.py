@@ -33,6 +33,7 @@ import traceback
 
 import san_probe
 import xz2_boot as x
+import xz2_movie
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 GOLDEN = os.path.join(HERE, "golden.json")
@@ -174,6 +175,7 @@ def job(args):
 class Live:
     """A camera as the window has it, at the speed of a real one or as fast as this PC can."""
     def __init__(self, model, data, start):
+        self.data = data
         self.m = new_camera(model, data, load(start), live=True)
         self.wait(6000)
 
@@ -284,6 +286,33 @@ def live_speed(c):
     return f"live view {speed:.0%}, under quick key presses {keys:.0%} at the slowest"
 
 
+def live_sleep(c):
+    """A minute without a key: it must fall asleep with its lens out, wake up with MENU, and switch off by itself after a longer sleep."""
+    model, kept, at = c.m.model, {"parts": c.m.parts, "backup": c.m.backup}, c.m.zoom_at
+
+    def until_off(m, ms):
+        while m.ms < ms and not m.left and m.stop_reason == "time limit":
+            m.run(30, until_ms=m.ms + 100)
+        m.uc.going = m.left is None
+        return m.left
+
+    left = until_off(c.m, 75000)
+    must(left and left["asleep"], "it did not fall asleep")
+    must(abs(c.m.zoom_at - at) < 50, "the lens moved")
+    slept, said = c.m.off, {}
+    for how in ("timer", "menu"):
+        m = c.m = x.LabCamera(*c.data, parts={k: bytearray(v) for k, v in kept["parts"].items()}, card=x.blank_card(), live=True,
+                              model=model, woken=(left, how))
+        m.set_date(DATE, bytearray(kept["backup"]))
+        if how == "menu":
+            m.at(150, m.hold, how, False)
+        said[how] = until_off(m, 4000), m.zoom_at
+    must(said["timer"][0] and not said["timer"][0]["asleep"] and said["timer"][1] < 600, "the sleep timer did not switch it off with the lens in")
+    must(said["menu"][0] is None and abs(said["menu"][1] - at) < 50, "MENU did not wake it")
+    must(max(v for _, v in x.render(x.snapshot(c.m)).getextrema()) > 100, "the screen is black after waking")
+    return f"asleep after {slept / 1000:.0f} s, woken by MENU; after {left['seconds']} s of sleep it switches off"
+
+
 def live_job(args):
     name, model, data, start, known = args
     c, text = None, ""
@@ -305,7 +334,7 @@ def separate(jobs):
     return cf.ProcessPoolExecutor(jobs, mp_context=multiprocessing.get_context("spawn"), max_tasks_per_child=1)
 
 
-LIVE = {"photo": live_photo, "movie": live_movie, "exposure": live_exposure, "speed": live_speed}
+LIVE = {"photo": live_photo, "movie": live_movie, "exposure": live_exposure, "speed": live_speed, "sleep": live_sleep}
 
 
 def main():
@@ -320,6 +349,7 @@ def main():
     if os.path.exists(GOLDEN):
         with open(GOLDEN, encoding="utf-8") as f:
             golden = json.load(f)
+    movies = xz2_movie.available()
     firmware, bad, t0 = {}, 0, time.time()
     for path in a.firmware:
         try:
@@ -337,8 +367,10 @@ def main():
             f.result()
             print(f"  {setups[f]} ready after {time.time() - t0:.0f} s", flush=True)
         print(f"first power-on done, {time.time() - t0:.0f} s", flush=True)
-        wanted = [n for n in EXACT if EXACT[n][0] in firmware and (not a.only or n in a.only)]
+        wanted = [n for n in EXACT if EXACT[n][0] in firmware and (not a.only or n in a.only) and (movies or n != "xz2-movie")]
         todo = [(n, *firmware[EXACT[n][0]], starts[EXACT[n][0]], pictures) for n in wanted]
+        if not movies:
+            print("movies are not checked: pip install -r requirements-movies.txt", flush=True)
         new = {}
         for f in cf.as_completed([pool.submit(job, t) for t in todo]):
             name, layers, odd, took = f.result()
@@ -352,7 +384,7 @@ def main():
         if "XZ-2" in firmware and not a.record:
             known = [p for run in golden["runs"].values() for p in run["made up"]]
             for name in LIVE:
-                if not a.only or name in a.only:            # one at a time, with the PC to itself
+                if (not a.only or name in a.only) and (movies or name != "movie"):          # one at a time, with the PC to itself
                     name, text, odd = alone.submit(live_job, (name, *firmware["XZ-2"], starts["XZ-2"], known)).result()
                     bad += bool(odd)
                     print(f"{'BAD ' if odd else 'good'} live {name}: {text}", *("\n       " + o for o in odd), flush=True)

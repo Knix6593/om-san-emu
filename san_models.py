@@ -28,6 +28,7 @@ the tool, or it was unsure.
   labels   other names for controls, where the camera's are different
   set-up   what a new owner does, one text per switching on: keys, ":" ms to wait after it (550), and waiting times
   ready    registers that must read as something for the start to go on
+  sleep    True: it can sleep and be woken, see LabCamera.fall_asleep(). Tried out on the XZ-2 only
 
 Cameras of 2009 and before have some of these as well:
   helper   what their second processor, which has the keys, clock and battery, says switched the camera on; see class Helper
@@ -45,7 +46,7 @@ KEY, NEWS = "key", "news"                                  # for the helper: a k
 
 def camera(base, own):
     """A camera like another one, but with its own places: none are taken over."""
-    return {**base, "labels": {}, **own, "places": {**dict.fromkeys(base["places"]), **own["places"]}}
+    return {**base, "labels": {}, "sleep": False, **own, "places": {**dict.fromkeys(base["places"]), **own["places"]}}
 
 
 DATE = "up right up right up right up right up "           # year, month, day, hour, minute: the first value each
@@ -95,7 +96,7 @@ XZ2 = {
     # Encoder counts of the lens's end stops and of the vane in the light sensor, where it rests when off, pulses per
     # millisecond at full drive. The upper stop and the speed are guesses.
     "zoom": {"stops": (390, 1800), "vane": (947, 1053), "parked": 427, "speed": 1.0},
-    "focus pin": (2, 10), "frame interrupts": (23, 64),
+    "focus pin": (2, 10), "frame interrupts": (23, 64), "sleep": True,
 }
 
 XZ10 = {

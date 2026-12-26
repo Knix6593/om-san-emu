@@ -27,7 +27,7 @@ Nothing is written to the firmware files or to any device.
 
 MODELLED from the firmware's own drivers: interrupt controller, six timers, memory-fill and copy engines, JPEG
 encoder and decoder (need pillow), resizer and image-processor completion, sensor timing generator, buttons, mode
-dial, rear dial, front ring, touch screen, raw development and scaling, movie encoder and decoder (xz2_movie.py, needs av), the sensor's serial bus, zoom motor with encoder, end stops and vane, focus home sensor, aperture motor and grey filter, audio engine, USB device
+dial, rear dial, front ring, touch screen, raw development and scaling, movie encoder and decoder (xz2_movie.py, needs the optional package av), the sensor's serial bus, zoom motor with encoder, end stops and vane, focus home sensor, aperture motor and grey filter, audio engine, USB device
 controller, HDMI hot-plug and EDID bus, input clock, general-purpose pins, the second processor with its own program (xz2_stabiliser.py), clock-chip link,
 display pointers and palette, flash partitions and internal memory (at the firmware's read/write calls, not the
 OneNAND chip itself), CP15 TCM registers, IRQ/SWI entry, wait-for-interrupt.
@@ -817,6 +817,8 @@ class XZ2:
         elif a == INPUTS + 0x1C0:                   # rear-dial counter: bit 0 = take a reading, then recentre
             v = v & 0xFF00FFFE | (0x7F + self.dial & 0xFF) << 16
             self.dial = 0
+        elif a == INPUTS + 0x400 and v == 0x10 and self.model.get("sleep"):
+            self.fall_asleep()
         elif a == INPUTS + 0x400 and v == 0x10 and self.model["lines"]:       # the power controller of the older cameras: off
             self.dead, self.off = True, self.off or self.ms
             self._halt("off")
@@ -1051,6 +1053,9 @@ class XZ2:
         self.reg[JPEG + 0xB0] = 1
         self.pending &= ~(1 << self.jpeg_irq)
         self.background(work, then)
+
+    def fall_asleep(self):
+        """Override to keep what outlives the main power."""
 
     def every_ms(self):
         """Override to model hardware that runs on its own clock."""
@@ -1701,7 +1706,7 @@ class Viewfinder:
 
 class LabCamera(Camera):
     """Camera plus the stand-ins described at the top of this file."""
-    def __init__(self, *a, lens=True, card=None, sensor=True, **k):
+    def __init__(self, *a, lens=True, card=None, sensor=True, woken=None, **k):
         super().__init__(*a, **k)
         self.standins, self.frames, self.sensor, self.keys = collections.Counter(), 0, sensor, []
         self.frame_ms, self.wheel = 0, 0
@@ -1734,6 +1739,10 @@ class LabCamera(Camera):
         if self.model.get("older images"):                  # counters of the sensor's and the display's line
             both = lambda: self.line() | self.line() << 16
             self.fixed.update({0xF010058C: self.sensor_position, 0xF0100584: both, 0xF0100588: both})
+        self.no_movies = False                              # the movie button was pressed, but PyAV is not installed
+        self.left = None                                    # what is left after the main power went off, see fall_asleep()
+        if woken:
+            self.wake_up(*woken)
         self.mode(2)                                        # dial at P
         part, sectors = self.model["internal"]
         self.internal = Store(self, "internal memory", self.parts[part], sectors)
@@ -1762,6 +1771,34 @@ class LabCamera(Camera):
     def at(self, ms, fn, *args):
         self.keys.append((ms, fn, args))
 
+    def fall_asleep(self):
+        """The firmware cuts the main power, the last thing it does. Asleep or off is the same but for what switches it on
+        again: buttons at +0x188 (when off only playback), switches at +0x28C from bit 8 on, and by bit 5 of that a timer (+0x11C,
+        upper half, assumed to count in 2 s). The lens stays out in sleep; +0x210 seems to tell the next start so."""
+        reg = lambda off: self.reg.get(INPUTS + off, 0)
+        self.off = self.off or self.ms
+        self.left = {"asleep": reg(0x188) & ~0x400 != 0, "buttons": reg(0x188), "switches": reg(0x28C), "seconds": (reg(0x11C) >> 16) * 2, "lens": (self.zoom_at, self.focus_at),
+                     "registers": {INPUTS + off: reg(off) for off in (0x210, 0x320)}}
+
+    def wakes(self, name):
+        """Whether a control switches the sleeping or switched-off camera on."""
+        where, bit = self.model["controls"].get(name, (0, 0))
+        mask = self.left and {BUTTONS: self.left["buttons"], SWITCHES: self.left["switches"] >> 8}.get(where)
+        return bool(mask and mask >> bit & 1)
+
+    def wake_up(self, left, how):
+        """Before the start: what the last one left behind (or None), and the control that is held now, or "timer". The firmware finds it
+        in the power controller's latches: buttons at +0x308; switches at +0x30C from bit 8 on, with the timer in bit 5."""
+        if left:
+            self.reg.update(left["registers"])
+            self.zoom_at, self.focus_at = left["lens"]
+        if how == "timer":
+            self.reg[INPUTS + 0x30C] = 1 << 5
+        elif how in self.model["controls"]:
+            where, bit = self.model["controls"][how]
+            self.reg[INPUTS + (0x308 if where == BUTTONS else 0x30C)] = 1 << bit + 8 * (where != BUTTONS)
+            self.hold(how)
+
     def hold(self, name, on=True):
         """Press or release a control by name; plug or unplug a cable."""
         if name == "hdmi":
@@ -1770,6 +1807,11 @@ class LabCamera(Camera):
             return self.finder.button(on) if name == "vf-button" else self.finder.plug(name, on)
         if name not in self.model["controls"]:
             return                                          # this camera has no such control, or it is not known yet
+        if name == "movie":
+            from xz2_movie import available
+            self.no_movies = not available()
+            if self.no_movies:
+                return                                      # the firmware would wait for pictures that never come
         where, bit = self.model["controls"][name]
         if where == san_models.KEY:                         # a camera with a helper: messages; released is 0x40 less
             self.helper.tell(0xD8, bit if on else bit - 0x40)
@@ -2551,8 +2593,10 @@ def main():
     print(f"{'jpegs':18s} {len(m.jpegs)} decoded, {len(m.encoded)} encoded")
     print(f"{'guessed polls':18s} {len(m.guessed)} places")
     if nd:
+        if m.no_movies:
+            print(f"{'movies':18s} not possible: python -m pip install -r requirements-movies.txt")
         if m.off:
-            print(f"{'switched off':18s} {m.off} ms")
+            print(f"{'fell asleep' if m.left and m.left['asleep'] else 'switched off':18s} {m.off} ms")
         for ms, text in m.usb.log:
             print(f"{'USB':18s} {ms} ms  {text}")
         if m.tv.on:
