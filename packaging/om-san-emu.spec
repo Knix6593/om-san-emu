@@ -14,10 +14,10 @@ movies = os.environ.get("OM_SAN_EMU_MOVIES") == "1"
 assert not movies or importlib.util.find_spec("av"), "for movies:  pip install -r requirements-movies.txt"
 
 a = Analysis(
-    [os.path.join(top, "camera_gui.py")],
-    pathex=[top],
+    [os.path.join(top, "emu", "camera_gui.py")],
+    pathex=[os.path.join(top, "emu")],
     binaries=[(f, "unicorn/lib") for f in emulator],
-    datas=[(os.path.join(SPECPATH, "icon.png"), "packaging"), (os.path.join(top, "images", "bird.png"), "images"), (os.path.join(top, "LICENSE"), ".")],
+    datas=[(os.path.join(SPECPATH, "icon.png"), "packaging"), (os.path.join(top, "emu", "scenes", "bird.png"), "emu/scenes"), (os.path.join(top, "LICENSE"), ".")],
     hiddenimports=["san_controls", "san_models", "san_patch", "san_probe", "xz2_card", "xz2_image", "xz2_movie", "xz2_sound", "xz2_stabiliser", "PIL._tkinter_finder"] + collect_submodules("unicorn") + (collect_submodules("av") if movies else []),
     excludes=["capstone", "setuptools", "pkg_resources"] + ([] if movies else ["av"]),
 )

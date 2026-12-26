@@ -2,7 +2,7 @@
 rem Builds dist\om-san-emu.exe on this PC. Needs Python 3 from python.org and, this once, the internet.
 rem   build_exe.bat          asks whether to include movies
 rem   build_exe.bat movies   includes them; build_exe.bat plain does not. Neither asks
-cd /d "%~dp0"
+cd /d "%~dp0.."
 set OM_SAN_EMU_MOVIES=
 if /i "%~1"=="movies" set OM_SAN_EMU_MOVIES=1
 if not "%~1"=="" goto chosen

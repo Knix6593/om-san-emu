@@ -3,7 +3,7 @@
 """xz2_boot.py - runs the Olympus XZ-2 v1.3 main program in Unicorn, and that of the XZ-10 v1.1 as far as live view and menus.
 
     py -m pip install unicorn pillow numpy av
-    py xz2_boot.py SAN_E_531_1300_0000_0000.bin --camera-ms 4000 --out boot_out
+    py emu/xz2_boot.py SAN_E_531_1300_0000_0000.bin --camera-ms 4000 --out boot_out
 
 The update file as downloaded is enough; the records from san_probe.py --split also work (MAIN, --nd1, --nd2). What differs
 between cameras is in san_models.py. With both flash records it reaches the shooting screen. A blank virtual camera is powered on once so the
@@ -2563,7 +2563,7 @@ def main():
                          "or an image file of a card. It is not changed, --out saves the files")
     ap.add_argument("--locked", action="store_true", help="the card's lock switch is on")
     ap.add_argument("--light", type=float, default=1500, help="scene brightness: 30 dark room, 1500 indoors (default), 40000 sun")
-    ap.add_argument("--picture", metavar="FILE", help="photograph this image instead of the test chart, e.g. images/bird.png")
+    ap.add_argument("--picture", metavar="FILE", help="photograph this image instead of the test chart, e.g. emu/scenes/bird.png")
     ap.add_argument("--jammed-lens", action="store_true", help="the zoom motor does not turn")
     ap.add_argument("--real-sensor", action="store_true", help="leave out the sensor stand-in")
     names = [*dict.fromkeys(n for c in san_models.MODELS for n in c["controls"]), "hdmi", "vf2", "vf3", "vf4", "vf-button"]

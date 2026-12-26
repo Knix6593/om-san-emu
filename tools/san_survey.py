@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """san_survey.py - how much another Sanyo-built camera shares with the XZ-2, at a first look (san_port.py goes deeper).
 
-    py san_survey.py XZ2.bin OTHER.bin [MORE.bin ...] [--no-start] [--csv FILE]
+    py tools/san_survey.py XZ2.bin OTHER.bin [MORE.bin ...] [--no-start] [--csv FILE]
 
 Every file may be the firmware as downloaded (SAN_E_*.bin) or a main record from san_probe.py --split. Read-only, and
 nothing of the firmware is written anywhere. For each camera it reports:

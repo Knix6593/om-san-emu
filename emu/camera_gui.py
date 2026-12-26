@@ -3,7 +3,7 @@
 """camera_gui.py - an emulated camera as a window with working controls. Also what om-san-emu.exe runs.
 
     py -m pip install -r requirements.txt
-    py camera_gui.py [update file, e.g. SAN_E_531_1300_0000_0000.bin] [--patch changes.json]
+    py emu/camera_gui.py [update file, e.g. SAN_E_531_1300_0000_0000.bin] [--patch changes.json]
 
 Without a file name it asks for one: the original update file of a camera listed in san_models.py (or, for the XZ-2, 00_MAIN
 from "san_probe.py --split" with 01_ND1 and 02_ND2 beside it). It draws the controls that camera has. Settings, internal
@@ -35,10 +35,10 @@ import xz2_sound
 
 VERSION = "0.13"
 SOURCE = "https://github.com/Knix6593/om-san-emu"
-HERE = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))        # inside the .exe, or this folder
+HERE = getattr(sys, "_MEIPASS", os.path.dirname(os.path.dirname(os.path.abspath(__file__))))     # inside the .exe, or the main folder
 HOME = os.path.join(os.path.expanduser("~"), ".om-san-emu")
 CONFIG, ERRORS, REPORT = (os.path.join(HOME, n) for n in ("config.json", "errors.txt", "speed.txt"))
-SCENES = {"Colour bars": None, "Bird": os.path.join(HERE, "images", "bird.png")}
+SCENES = {"Colour bars": None, "Bird": os.path.join(HERE, "emu", "scenes", "bird.png")}
 
 
 # ---- firmware and saved state -----------------------------------------------------------------------------------

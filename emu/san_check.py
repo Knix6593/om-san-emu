@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """san_check.py - does the emulator still do what it did, and does it do anything odd?
 
-    py san_check.py UPDATE.bin ... [--only NAME ...] [--jobs N]        any of the cameras; 40 minutes for all
-    py san_check.py UPDATE.bin ... --record "reason"        accept the present results as the new reference
-    py san_check.py UPDATE.bin --patch MY.json              does a changed firmware still work? See san_patch.py
+    py emu/san_check.py UPDATE.bin ... [--only NAME ...] [--jobs N]        any of the cameras; 40 minutes for all
+    py emu/san_check.py UPDATE.bin ... --record "reason"        accept the present results as the new reference
+    py emu/san_check.py UPDATE.bin --patch MY.json              does a changed firmware still work? See san_patch.py
 
 Two kinds of runs:
   exact   Not in real time, so every run is the same to the last instruction. The results are compared with golden.json, layer
@@ -44,7 +44,7 @@ import xz2_movie
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 GOLDEN = os.path.join(HERE, "golden.json")
-BIRD = os.path.join(HERE, "images", "bird.png")
+BIRD = os.path.join(HERE, "scenes", "bird.png")
 sha = lambda b: hashlib.sha256(b).hexdigest()[:16]
 
 # name: (camera, camera ms, actions). An action is (ms, what, value[, held for ms])

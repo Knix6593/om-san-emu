@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """san_patch.py - changes to a firmware, for trying them in the emulator. The update file itself is never written.
 
-    py san_patch.py UPDATE.bin CHANGED.bin -o my.json    what differs between the original and a changed update file, as a patch file
-    py san_patch.py UPDATE.bin my.json                   does this patch file fit?
+    py emu/san_patch.py UPDATE.bin CHANGED.bin -o my.json    what differs between the original and a changed update file, as a patch file
+    py emu/san_patch.py UPDATE.bin my.json                   does this patch file fit?
 
 san_debug.py, san_check.py and camera_gui.py take either kind, a patch file or a changed update file, with --patch. A patch file:
 

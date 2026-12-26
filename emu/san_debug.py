@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """san_debug.py - run a camera step by step: breakpoints, traces, watched memory, calls into the firmware.
 
-    py san_debug.py UPDATE.bin                                   asks for commands
-    py san_debug.py UPDATE.bin wait:3000 press:menu wait:800 shot:menu.png
-    py san_debug.py UPDATE.bin --patch my.json trace:0x4C7E40 wait:3000 expect:0x9BE8D0=48696875
+    py emu/san_debug.py UPDATE.bin                                   asks for commands
+    py emu/san_debug.py UPDATE.bin wait:3000 press:menu wait:800 shot:menu.png
+    py emu/san_debug.py UPDATE.bin --patch my.json trace:0x4C7E40 wait:3000 expect:0x9BE8D0=48696875
 
 Commands, on the command line, from a file (--script FILE) or typed in. Numbers can be 0x hexadecimal; times are camera milliseconds.
 ADDR can also be a name from san_models.py in quotes, such as "power off".

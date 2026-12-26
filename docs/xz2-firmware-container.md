@@ -46,4 +46,4 @@ For Ghidra: Raw Binary, `ARM:LE:32:v5t`, base 0x00000000.
 - Olympus calls the XZ-2's processor "TruePic VI". It is not the MN103 design found in the PEN models sold under that
   name, so no code can be moved between them.
 - Olympus models whose update file starts with `SAN_` are the candidates for this emulator. Later ones include the
-  XZ-10 (`SAN_E_546`) and TG-Tracker (`SAN_E590`). Apart from the XZ-2, the XZ-10, SZ-12 and SP-600UZ have been tried so far; see [the family notes](sanyo-family.md).
+  XZ-10 (`SAN_E_546`) and TG-Tracker (`SAN_E590`). See [the family notes](sanyo-family.md) for those compared so far.

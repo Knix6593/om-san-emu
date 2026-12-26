@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """san_probe.py - first look at a Sanyo-built Olympus firmware (SAN_E_*.bin). Read-only.
 
-    py san_probe.py SAN_E_531_1300_0000_0000.bin [--split OUTDIR]
+    py emu/san_probe.py SAN_E_531_1300_0000_0000.bin [--split OUTDIR]
 
 Answers, in order:
   1. Which scramble (if any) gives a readable container?

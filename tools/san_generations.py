@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """san_generations.py - how much the generations of Sanyo's camera chip have in common, from the firmware of their cameras.
 
-    py san_generations.py FIRMWARE.bin [MORE.bin ...] [--blocks]
+    py tools/san_generations.py FIRMWARE.bin [MORE.bin ...] [--blocks]
 
 Every file may be the firmware as downloaded or a main record from san_probe.py --split. Read-only. It prints, for each pair of
 cameras, how much of the one on the left is also in the one above:

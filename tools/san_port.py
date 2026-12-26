@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """san_port.py - finds the places the emulator needs in another Sanyo-built camera's firmware.
 
-    py san_port.py XZ2.bin OTHER.bin [--via MIDDLE.bin ...]        places, moved register blocks, interrupt numbers
-    py san_port.py --family XZ2.bin A.bin B.bin ...                how much code each pair of cameras shares
+    py tools/san_port.py XZ2.bin OTHER.bin [--via MIDDLE.bin ...]        places, moved register blocks, interrupt numbers
+    py tools/san_port.py --family XZ2.bin A.bin B.bin ...                how much code each pair of cameras shares
 
 Files are the updates as downloaded, or main records from san_probe.py --split. Read-only.
 
@@ -19,6 +19,7 @@ import sys
 
 import numpy as np
 
+sys.path.insert(1, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "emu"))
 import san_models
 import san_probe
 

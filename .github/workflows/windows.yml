@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ["*.py", "requirements.txt", "packaging/**", ".github/workflows/windows.yml"]
+    paths: ["emu/**", "requirements.txt", "packaging/**", ".github/workflows/windows.yml"]
     tags: ["v*"]
 
 permissions:

@@ -2,10 +2,10 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """xz2_card.py - memory cards for the emulated cameras: SD, SDHC, SDXC, microSD in its adapter, and xD.
 
-    py xz2_card.py                                       the cards there are
-    py xz2_card.py sdxc-64g NEW.img                      a freshly formatted card as an image file (most of it takes no space)
-    py xz2_card.py --list CARD.img                       the files on an image, also one read from a real card
-    py xz2_card.py --extract FOLDER CARD.img
+    py emu/xz2_card.py                                       the cards there are
+    py emu/xz2_card.py sdxc-64g NEW.img                      a freshly formatted card as an image file (most of it takes no space)
+    py emu/xz2_card.py --list CARD.img                       the files on an image, also one read from a real card
+    py emu/xz2_card.py --extract FOLDER CARD.img
 
 What a camera takes is in san_models.py. The firmware's own file system code does all the work on a card; the code here only makes
 new ones and reads files off them. A card is a Disk, which stores just the parts that were written to.
