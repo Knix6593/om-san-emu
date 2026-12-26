@@ -108,6 +108,7 @@ XZ2 = {
 
 XZ10 = {
     "name": "XZ-10", "update": "SAN_E_546_1101", "chip": "EV7",
+    "cards": xz2_card.SDXC,
     "sha256": "85741023db671ea175596c8650da52791eacfafd59e614ae03e46789f4edba3e",          # v1.1, main record, unpacked
     "start": 0, "vectors": 0, "helper": False, "records": ("ND1", "ND2"), "flash": "partitions", "resources": ((0x69, 0xA000), (0x69, 0x18E00)), "internal": (0x69, 0xA000),
     "preloaded": ((0x68, 0x100, 0x6FFBF000), (0x6C, 0x100, 0x6FFDF000), (0x67, 0x1C0, 0x6FF7F000)),
