@@ -2,7 +2,7 @@
 
 om-san-emu is an Emulator for Olympus cameras that are designed/produced by Sanyo (maker_code: `SAN`, firmware files named `SAN_E_…`).
 Modeled around the **Olympus XZ-2, firmware 1.3**, as the base architecture. It runs the camera's own main program on a
-PC, from reset, with the hardware around it modelled in Python.
+PC, from reset, with the hardware around it modeled in Python.
 
 This emulator is made as part of a research effort on non MN103 Olympus/OM System Cameras. After discovering that the XZ-2 was not
 using MN103, rather an ARM-based CPU, there is a new research gap to be explored in the current OM firmware research space. After much
