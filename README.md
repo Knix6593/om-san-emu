@@ -5,9 +5,9 @@ Modeled around the **Olympus XZ-2, firmware 1.3**, as the base architecture. It 
 PC, from reset, with the hardware around it modelled in Python.
 
 This emulator is made as part of a research effort on non MN103 Olympus/OM System Cameras. After discovering that the XZ-2 was not
-using MN103, rather an ARM-based CPU, there is a new research gap to be explored in the current OM Custom Firmware space. After much
+using MN103, rather an ARM-based CPU, there is a new research gap to be explored in the current OM firmware research space. After much
 deliberation, I decided to create this emulator in hopes of exploring the custom firmware possibilities of the XZ-2 and encouraging
-other people to build mods for the small subset of Sanyo-designed Olympus Cameras.
+other people to expand research for the small subset of Sanyo-designed Olympus Cameras.
 
 
 ![The camera window](docs/img/gui.png)
@@ -18,6 +18,9 @@ exposure numbers come from the firmware.*
 The Emulator primarily targets Olympus cameras with the Sanyo EV series of processors, with 7 generations of it being covered in
 this emulator (EV1-EV7). A handful of Sanyo SX Series equipped cameras were also brought in as comparisons, but only one, the SX8,
 can be feasibly intergrated to this emulator.
+
+Note: This project bears no relation to [om-emu](https://github.com/flatpanda/om-emu). No code was used from it, or rather, code
+can't be used from it due to the difference in architecture.
 
 ## Current state of the Emulator
 
