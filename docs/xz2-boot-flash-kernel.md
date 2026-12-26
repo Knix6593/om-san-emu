@@ -71,6 +71,9 @@ link at 0xE1E02400 (commands 0x78000000 and 0x7C000000, reply marked 0x53), filt
   counted in 512-byte sectors. ND1 has 6 entries. Data starts at 0x1400.
 - ND1 sectors 1-9 are further directories in the same form. Sector 3 lists 39 language packs, each with a header
   `MODEL_CODE=SG655 FONT_VERSION=Version 1.000 LANG=xxx`. Language numbers: ENG 1, JPN 2, FRA 3, DEU 4, IND 0x26, PTB 0x27.
+- **Checksum of a language:** a pack is a sector whose last word (+0x1FC) is the byte sum of the rest of the pack, then the text above. If it is
+  wrong, every text reads "NO FONT". True for all 39 packs of the XZ-2, XZ-10, SZ-12, SP-600UZ and mju 7000; `san_patch.py` corrects it.
+  A second sum over all of ND1, checked by 0x3A7B90, seems to be used only by a service function.
 - ND2 holds five RIFF/WAVE tracks from 0x1400.
 
 ## Display

@@ -3,7 +3,7 @@
 """camera_gui.py - an emulated camera as a window with working controls. Also what om-san-emu.exe runs.
 
     py -m pip install -r requirements.txt
-    py camera_gui.py [update file, e.g. SAN_E_531_1300_0000_0000.bin]
+    py camera_gui.py [update file, e.g. SAN_E_531_1300_0000_0000.bin] [--patch changes.json]
 
 Without a file name it asks for one: the original update file of a camera listed in san_models.py (or, for the XZ-2, 00_MAIN
 from "san_probe.py --split" with 01_ND1 and 02_ND2 beside it). It draws the controls that camera has. Settings, internal
@@ -11,6 +11,7 @@ memory and card of each camera are kept in the .om-san-emu folder in your home f
 """
 import calendar
 import collections
+import hashlib
 import itertools
 import json
 import multiprocessing as mp
@@ -29,9 +30,10 @@ import zipfile
 import san_controls
 import san_models
 import xz2_boot as x
+import xz2_card
 import xz2_sound
 
-VERSION = "0.11"
+VERSION = "0.13"
 SOURCE = "https://github.com/Knix6593/om-san-emu"
 HERE = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))        # inside the .exe, or this folder
 HOME = os.path.join(os.path.expanduser("~"), ".om-san-emu")
@@ -41,9 +43,9 @@ SCENES = {"Colour bars": None, "Bird": os.path.join(HERE, "images", "bird.png")}
 
 # ---- firmware and saved state -----------------------------------------------------------------------------------
 
-def state_file(model):
-    """Each camera has its own: xz2.zip, sp-600uz.zip..."""
-    return os.path.join(HOME, {"XZ-2": "xz2"}.get(model["name"], model["name"].lower()) + ".zip")
+def state_file(model, patched=""):
+    """Each camera has its own: xz2.zip, sp-600uz.zip... A changed firmware gets a copy, so that it cannot spoil the settings and card."""
+    return os.path.join(HOME, {"XZ-2": "xz2"}.get(model["name"], model["name"].lower()) + ("-patched" if patched else "") + ".zip")
 
 
 def own_data(model, parts, records):
@@ -58,23 +60,30 @@ def own_data(model, parts, records):
             yield f"flash_{p:02X}_{at:X}", data, at, len(data)
 
 
-def save_state(model, records, parts, card, backup):
+def save_state(model, records, parts, card, backup, patched=""):
     """Settings, internal memory, card, and the chip that a backup battery keeps alive."""
     os.makedirs(HOME, exist_ok=True)
-    path = state_file(model)
+    path = state_file(model, patched)
     with zipfile.ZipFile(path + ".new", "w", zipfile.ZIP_DEFLATED, compresslevel=1) as z:
         for name, data, a, b in own_data(model, parts, records):
             z.writestr(name, bytes(data[a:b]))
-        z.writestr("card", bytes(card))
+        z.writestr("card", card.pack())
         z.writestr("backup", bytes(backup))
+        z.writestr("patches", patched)
     os.replace(path + ".new", path)
 
 
-def load_state(model, records):
+def load_state(model, records, patched=""):
     """(parts, card, backup), or None if there is nothing usable yet."""
+    if patched:                                             # with other changes than last time, start from the original's again
+        try:
+            with zipfile.ZipFile(state_file(model, patched)) as z:
+                patched = patched if z.read("patches").decode() == patched else ""
+        except (OSError, KeyError, zipfile.BadZipFile):
+            patched = ""
     try:
-        with zipfile.ZipFile(state_file(model)) as z:
-            parts, card, backup = x.blank_flash(model, records), bytearray(z.read("card")), bytearray(z.read("backup"))
+        with zipfile.ZipFile(state_file(model, patched)) as z:
+            parts, card, backup = x.blank_flash(model, records), xz2_card.Disk.unpack(z.read("card")), bytearray(z.read("backup"))
             stored = {n: tuple(int(v, 16) for v in n.split("_")[1:]) for n in z.namelist() if n.startswith("flash_")}
             for name, (p, at) in stored.items():
                 data = z.read(name)
@@ -147,23 +156,26 @@ class Runner:
     """Runs the emulator, takes commands from the window, and sends it pictures, sounds and messages."""
     FRAME = 0.08                                            # seconds between pictures, at least
 
-    def __init__(self, pipe, path, post):
+    def __init__(self, pipe, path, post, patches=()):
         self.pipe, self.m, self.plugged, self.has_card, self.mode = pipe, None, {}, True, 2
         self.light, self.focus, self.picture, self.down, self.quit = 1500.0, 1050, None, {}, False
         self.trouble, self.streaming, self.heard, self.last, self.sent, self.usb_said, self.speed = None, False, 0, None, 0.0, 0, (time.perf_counter(), 0)
         self.post, self.last_one, self.slept = post, None, 0.0      # the camera that was switched off last, and when
-        self.clicked = None, 0
+        self.clicked, self.locked = (None, 0), False
         self.rows, self.asleep, self.did = collections.deque(maxlen=180), 0.0, []
         self.tell("state", "loading")
         try:
-            import san_probe
-            self.model, self.image, *self.nd = san_probe.load_update(path)
+            import san_patch
+            self.model, (self.image, *self.nd), changes, said = san_patch.load(path, patches)
         except ValueError as e:
             raise WrongFile(str(e)) from None
         self.tell("camera", self.model["name"])
+        self.patched = hashlib.sha256(repr([(p["in"], p["at"], p["new"]) for p in changes]).encode()).hexdigest()[:16] if patches else ""
+        for text in said:
+            self.tell("patched", text)
         waiting, clock = [], self.model["clock"]
         done = lambda: self.backup[clock["set"][0]] & clock["set"][1]
-        self.parts, self.card, self.backup = load_state(self.model, self.nd) or (None, x.blank_card(), bytearray(256))
+        self.parts, self.card, self.backup = load_state(self.model, self.nd, self.patched) or (None, x.blank_card(), bytearray(256))
         if not done():                                      # a setup that was never finished: do it again, but keep the card
             self.parts, self.backup = None, bytearray(256)
         if self.parts is None:
@@ -218,7 +230,7 @@ class Runner:
         # playback must be held for a second, or the firmware switches off again; from sleep a click is made long enough
         self.last_one, self.down[how] = None, 1400 if left and how == "play" else 0
         if not self.has_card:
-            m.card = None
+            m.insert_card(None)
         m.mode(self.mode)
         for name, on in self.plugged.items():
             if on and name in ("flash-up", "lever"):
@@ -234,7 +246,7 @@ class Runner:
         self.last_one, self.slept = m, time.perf_counter()
         if not asleep:
             self.tell("state", "saving")
-        save_state(self.model, self.nd, self.parts, self.card, self.backup)
+        save_state(self.model, self.nd, self.parts, self.card, self.backup, self.patched)
         self.tell("state", "asleep" if asleep else "off")
 
     def wakes(self, name):
@@ -288,8 +300,23 @@ class Runner:
                 m.hold(name, on)
         elif what == "card":
             self.has_card = a[0]
-            if m:
-                m.card = self.card if a[0] else None
+            if m and self.model.get("card at start"):
+                self.swap()
+            elif m:
+                m.insert_card(self.card if a[0] else None)
+        elif what == "new card":                            # name, or the path of an image file
+            try:
+                self.card = xz2_card.Disk.load(a[0]) if os.path.isfile(a[0]) else xz2_card.new(a[0])
+            except (OSError, KeyError) as e:
+                return self.tell("log", f"This card cannot be used: {e}")
+            self.card.locked = self.locked
+            self.swap()
+        elif what == "lock":
+            self.locked = self.card.locked = a[0]
+            self.swap()
+        elif what == "save card":
+            self.card.save(a[0])
+            self.tell("log", f"card saved as {a[0]}")
         elif what == "mode":
             self.mode = a[0]
             if m:
@@ -329,6 +356,16 @@ class Runner:
                 self.power_off()
         elif what == "reset":
             self.quit = "reset"
+
+    def swap(self):
+        """Take the card out and put it in again, or another one."""
+        if self.m and self.model.get("card at start"):
+            self.tell("log", f"The {self.model['name']} looks for a card only when it starts: switch it on again")
+            self.power_off()
+        elif self.m and self.has_card:
+            m = self.m
+            m.insert_card(None)
+            m.at(m.ms + 1200, lambda: m.insert_card(self.card if self.has_card else None))
 
     def show(self):
         if time.perf_counter() - self.sent > self.FRAME:
@@ -426,10 +463,10 @@ class Runner:
                 self.start = time.perf_counter() - m.ms / 1000              # too slow to keep up: do not rush later
 
 
-def camera_process(pipe, path):
+def camera_process(pipe, path, patches=()):
     post = Post(pipe)
     try:
-        Runner(pipe, path, post).loop()
+        Runner(pipe, path, post, patches).loop()
         post.send("state", "gone")
     except (EOFError, BrokenPipeError, KeyboardInterrupt):
         pass
@@ -468,10 +505,10 @@ BODY, DECK, EDGE, KEY, KEY_ON, INK, DIM, BLUE, BACK = \
     "#26272a", "#303136", "#17181a", "#35363b", "#5b8dd6", "#e8e8ea", "#9a9ba1", "#7fb0f0", "#1b1c1f"
 
 class Window:
-    def __init__(self, tk, path):
+    def __init__(self, tk, path, patches=()):
         import tkinter as T
         from tkinter import ttk
-        self.T, self.ttk, self.tk, self.path = T, ttk, tk, path
+        self.T, self.ttk, self.tk, self.path, self.patches = T, ttk, tk, path, list(patches)
         self.k = k = max(0.55, min(1.0, (tk.winfo_screenheight() - 150) / 730, (tk.winfo_screenwidth() - 290) / 1090))
         self.speaker, self.model, self.side = None, san_models.XZ2, None
         self.folder, self.shots, self.pressed = tempfile.TemporaryDirectory(ignore_cleanup_errors=True), queue.Queue(1), {}
@@ -510,7 +547,15 @@ class Window:
                 old.destroy()
         self.model, self.pressed, self.toggles, self.mode, self.fitted, k = model, {}, {}, 2, None, self.k
         self.keys = san_controls.keys(model)
-        self.tk.title(f"om-san-emu: {model['name']}")
+        self.cards.delete(0, "end")
+        for name in model["cards"]:
+            what, _, _, system, _, _ = xz2_card.CARDS[name]
+            self.cards.add_command(label=f"New {what}, {system}", command=lambda name=name: self.new_card(name))
+        self.cards.add_separator()
+        self.cards.add_command(label="New card without a file system...", command=lambda: self.new_card(self.model["cards"][-1] + "-blank"))
+        self.cards.add_command(label="Insert a card image...", command=self.open_card)
+        self.cards.add_command(label="Save this card as an image...", command=self.save_card)
+        self.tk.title(f"om-san-emu: {model['name']}" + (" (changed firmware)" if self.patches else ""))
         self.c = self.T.Canvas(self.tk, width=1090 * k, height=712 * k, bg=BACK, highlightthickness=0)
         self.c.grid(row=0, column=0, padx=(8, 0), pady=(8, 0))
         self.draw()
@@ -522,16 +567,20 @@ class Window:
     def menu(self):
         T, bar = self.T, self.T.Menu(self.tk)
         for title, items in (
-                ("File", (("Open firmware...", self.other_firmware), ("Save photos to a folder...", self.export),
+                ("File", (("Open firmware...", self.other_firmware), ("Try a changed firmware...", self.try_patch),
+                          ("Back to the original firmware", self.no_patch), None, ("Save photos to a folder...", self.export),
                           ("Show settings folder", lambda: show_folder(HOME)), None, ("Exit", self.close))),
                 ("Camera", (("Power", lambda: (self.touch("power", True), self.tk.after(150, self.touch, "power", False))),
                             ("Take out the battery", lambda: self.send("battery")), None,
                             ("Factory reset and empty card...", self.reset))),
+                ("Card", ()),
                 ("Help", (("Keyboard and mouse", self.help), ("Save speed report", self.report), ("About", self.about)))):
             m = T.Menu(bar, tearoff=0)
             for item in items:
                 m.add_command(label=item[0], command=item[1]) if item else m.add_separator()
             bar.add_cascade(label=title, menu=m)
+            if title == "Card":                             # its items depend on the camera, see build()
+                self.cards = m
         self.tk.config(menu=bar)
 
     def help(self):
@@ -559,15 +608,52 @@ class Window:
     def other_firmware(self):
         path = ask_firmware(self.tk)
         if path:
-            self.path = os.path.abspath(path)
+            self.path, self.patches = os.path.abspath(path), []
             self.send("reset")                              # leaves without saving; a new one starts when it has gone
             if not self.process.is_alive():
                 self.start()
 
+    def new_card(self, name):
+        from tkinter import messagebox
+        if messagebox.askokcancel("New card", "The card in the camera and its photos will be thrown away. Continue?", parent=self.tk):
+            self.send("new card", name)
+
+    def open_card(self):
+        from tkinter import filedialog
+        path = filedialog.askopenfilename(parent=self.tk, title="The image of a whole card", filetypes=(("Card image", "*.img *.dd *.bin"), ("All files", "*.*")))
+        if path:
+            self.new_card(os.path.abspath(path))
+
+    def save_card(self):
+        from tkinter import filedialog
+        path = filedialog.asksaveasfilename(parent=self.tk, title="Save the card", defaultextension=".img", filetypes=(("Card image", "*.img"),))
+        if path:
+            self.send("save card", os.path.abspath(path))
+
+    def try_patch(self):
+        from tkinter import filedialog
+        path = filedialog.askopenfilename(parent=self.tk, title="A patch file, or a changed update file",
+                                          filetypes=(("Patch or update file", "*.json *.bin *.BIN"), ("All files", "*.*")))
+        if path:
+            self.restart([os.path.abspath(path)])
+
+    def no_patch(self):
+        if self.patches:
+            self.restart([])
+
+    def restart(self, patches):
+        self.patches = patches
+        self.tk.title(f"om-san-emu: {self.model['name']}" + (" (changed firmware)" if patches else ""))
+        if not self.process.is_alive():
+            return self.start()
+        self.hint.config(text="Switching the camera off and saving...")
+        self.send("quit")                                   # a new one starts when it has gone
+        self.tk.after(8000, lambda p=self.process: p is self.process and p.is_alive() and self.send("reset"))     # does it still switch off?
+
     # -- talking to the camera
     def start(self):
         self.pipe, child = mp.Pipe()
-        self.process = mp.Process(target=camera_process, args=(child, self.path), daemon=True)
+        self.process = mp.Process(target=camera_process, args=(child, self.path, self.patches), daemon=True)
         self.process.start()
         child.close()
 
@@ -612,7 +698,7 @@ class Window:
             self.pc = a[0]
         elif what == "setup":
             self.say_on_screen(f"Setting up the camera for the first time...\n{a[0]}%")
-        elif what == "log":
+        elif what in ("log", "patched"):
             self.note(a[0])
         elif what == "exported":
             self.note(f"{a[1]} file{'s' * (a[1] != 1)} saved in {a[0]}")
@@ -636,6 +722,8 @@ class Window:
         if state == "refused":
             from tkinter import messagebox
             messagebox.showerror("Cannot use this file", detail)
+            if self.patches:                                # the patch did not fit: go on without
+                return self.restart([])
             self.path = ask_firmware(self.tk)
             if not self.path:
                 return self.tk.destroy()
@@ -905,6 +993,7 @@ class Window:
             row.pack(fill="x")
             hold(row, "Viewfinder button", "vf-button")
         check(f, "Memory card", lambda on: self.send("card", on), True)
+        check(f, "Card's lock switch", lambda on: self.send("lock", on))
 
         f = group("In front of the lens")
         row = ttk.Frame(f)
@@ -1004,8 +1093,9 @@ class Window:
         from tkinter import messagebox
         if messagebox.askokcancel("Factory reset", "This erases the emulated camera's settings, its internal memory and the "
                                   "photos on its card. Photos you have already saved are not touched.", icon="warning"):
-            if os.path.exists(state_file(self.model)):
-                os.remove(state_file(self.model))
+            file = state_file(self.model, "yes" if self.patches else "")
+            if os.path.exists(file):
+                os.remove(file)
             self.send("reset")
             for v in self.cables.values():
                 v.set(False)
@@ -1106,6 +1196,11 @@ def main():
             path = json.load(f).get("firmware", "")
     except (OSError, ValueError):
         path = ""
+    patches = []
+    while "--patch" in sys.argv[1:-1]:
+        i = sys.argv.index("--patch")
+        patches.append(os.path.abspath(sys.argv[i + 1]))
+        del sys.argv[i:i + 2]
     if len(sys.argv) > 1:
         path = sys.argv[1]
     if not os.path.isfile(path):
@@ -1118,7 +1213,7 @@ def main():
         if not path:
             return
         tk.deiconify()
-    w = Window(tk, os.path.abspath(path))
+    w = Window(tk, os.path.abspath(path), patches)
     tk.mainloop()
     if w.path:
         os.makedirs(HOME, exist_ok=True)

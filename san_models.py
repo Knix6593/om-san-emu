@@ -20,6 +20,7 @@ the tool, or it was unsure.
   preloaded   (partition, sectors, address): what the boot loader, which is not in the update file, leaves in RAM
   older i2c   True: the I2C block is another one, see XZ2.i2c_older()
   older display   True: other places in the display's registers, see older_snapshot()
+  cards    the memory cards it takes, names from xz2_card.py
   windows  where RAM appears besides 0
   moved    register blocks at another address than on the XZ-2, 64 KB or 4 KB: first digits here -> there
   lines    True: the older interrupt controller, see XZ2.int_lines() in xz2_boot.py
@@ -39,6 +40,8 @@ Cameras of 2009 and before have some of these as well:
   jpeg interrupt   its number, where it is not 30
   made     (partition, first byte, contents) in flash that come from neither the update file nor the camera, but from its maker
 """
+
+import xz2_card
 
 BUTTONS, SWITCHES = 0x80000310, 0x80000314                 # after "moved"; pressed = 0
 KEY, NEWS = "key", "news"                                  # for the helper: a key's code, or messages for pressed and released
@@ -73,12 +76,15 @@ XZ2 = {
         "internal 4": 0xBC9C, "internal 5": 0xBCF4, "internal 6": 0xBD3C, "internal size": 0xBD84,
         "card 1": 0xB89C, "card read": 0xB8CC, "card write": 0xB914, "card fill": 0xB95C, "card 2": 0xB9A4,
         "card size": 0xB9E4, "card 3": 0xBA1C, "card query": 0xBA74,
+        "factory update": 0x35FDEC,                     # looks for FIRMWARE.BIN on a locked card
         # the rest
         "first message": 0x4C7E40, "power off": 0x621A7C, "focus sensor": 0xEC340,
         "viewfinder read": 0x72A8F0, "viewfinder write": 0x72A920,
         "focus position": 0x6FE08148, "iris position": 0x6FE08060, "grey filter": 0x6FE080FC,
-        "exposure": 0x6FE0AAC4,                         # of the photo: microseconds, then gain x 100
+        "exposure": 0x6FE0AA30,                         # of the frame being taken: microseconds, then gain x 100
         "movie size": 0x6FE1E545,
+        "white balance": 0x6FE1D473,                    # as chosen: 0 automatic, 1 sun, 2 bulb, 4 clouds, 8 shade, 12 fluorescent
+        "white balance found": 0x6FE0ABC4,              # for the photo, before bracketing: red, at +8 blue; 0x100 = 1
     },
     "windows": (0x40000000, 0x60000000), "moved": {}, "lines": False, "older i2c": False, "older display": False, "ready": {},
     "controls": {                                       # name: (register or pin port, bit)
@@ -91,6 +97,7 @@ XZ2 = {
     "panel": (720, 480), "touch": True,
     # The chip that keeps the time: I2C address, registers for second to year, (register, bit) for "date was set" and "never without power"
     "clock": {"chip": 0x30, "registers": range(0xB, 0x11), "month shift": 3, "set": (0xA, 2), "kept": (0xA, 1)},
+    "cards": xz2_card.SDXC,
     "set-up": ("8000", "2600 ok " + DATE + "ok ok 3500 " + RESET),
     "labels": {}, "modes": ("iAUTO", "P", "A", "S", "M", "C1", "C2", "SCN", "ART"), "has": ("dial", "ring", "accessory port", "hdmi", "av"),
     # Encoder counts of the lens's end stops and of the vane in the light sensor, where it rests when off, pulses per
@@ -146,7 +153,7 @@ XZ10 = {
 
 # 2012. The device layer of the SP-600UZ on a newer chip. Its lens start is skipped: in real time it often ends in "Zoom Error".
 SZ12 = camera(XZ2, {
-    "name": "SZ-12", "update": "SAN_E_541_1100", "chip": "EV6",
+    "name": "SZ-12", "update": "SAN_E_541_1100", "chip": "EV5",
     "sha256": "0ac272842d8af399b8c5108812246717655a1aaf67264882a8e46ae01e8f15ec",
     "start": 0x0, "records": ("NDATA", "NDAT2"), "flash": "devices", "resources": ((0x69, 0x5C00), (0x69, 0x12D00)),
     "internal": (0x69, 0x5C00),
@@ -180,7 +187,8 @@ SZ12 = camera(XZ2, {
 # 2010, and an older chip: other interrupt controller, I2C block and display. Its lens is not modelled yet, only declared fine.
 # The update file has no "EXTRDAT" (the camera's built-in manual), which it complains about for a moment after the start.
 SP600UZ = camera(XZ2, {
-    "name": "SP-600UZ", "update": "SAN_E_432_1101", "chip": "EV6",
+    "cards": xz2_card.SDHC, "card at start": True,         # it does not notice another card while it is on
+    "name": "SP-600UZ", "update": "SAN_E_432_1101", "chip": "EV4",
     "sha256": "f3c58c296cf8de811e77d3bd7c020d72ebf52d3786b5b8bea811de6ed4a62327",
     "start": 0x40000000, "records": ("NDATA", "NDAT2"), "flash": "devices", "resources": ((0x69, 0x4800), (0x69, 0x11C00)),
     "internal": (0x32, 0x20000),
@@ -220,7 +228,8 @@ SP600UZ = camera(XZ2, {
 # 2009, the oldest so far. A second processor has the keys, clock and battery and sends messages about them. Its lens start is
 # skipped, and its stabiliser only declared fine. The numbers of the messages are in the main task's tables, 0x40253EB0 on.
 MJU7000 = camera(XZ2, {
-    "name": "mju 7000", "update": "SAN_E_392_1100", "chip": "EV5",
+    "card at start": True, "cards": xz2_card.XD_AND_MICROSD,                     # microSD through an adapter (MASD-1) in the xD slot
+    "name": "mju 7000", "update": "SAN_E_392_1100", "chip": "EV3",
     "sha256": "37b5d1ef1f325dd1caacd8667b6cec5f1d55d8906b1138775f0fe427b15cf155",
     "start": 0x40000000, "vectors": 0x43FFFFE4, "helper": 0xA, "records": ("NDATA", "NDAT2"), "flash": "devices", "device first": True,
     "resources": ((0x69, 0x4000), (0x69, 0xDC00)), "internal": (0x32, 0x20000),
@@ -239,6 +248,9 @@ MJU7000 = camera(XZ2, {
         "create task": 0x40000BA4, "start task": 0x40000E58, "idle loop": 0x40005500,
         "card present": 0x4004E1EC, "card 1": 0x4004DF64, "card 2": 0x4004DFC0, "card read": 0x4004E00C, "card write": 0x4004E040,
         "card fill": 0x4004E080, "card speed": 0x4004E0C0, "card query": 0x4004E148, "card 3": 0x4004E17C, "xD card present": 0x4004DF34,
+        "xD card 1": 0x4004DC64, "xD card 2": 0x4004DD3C, "xD card read": 0x4004DDA8, "xD card write": 0x4004DDE4, "xD card again": 0x4004DD68,
+        "card adapter": 0x40059AF4,                     # is that an xD card, or the adapter with a microSD?
+        "xD card fill": 0x4004DE24, "xD card size": 0x4004DE74, "xD card query": 0x4004DE9C, "xD card 3": 0x4004DECC,
         "internal 1": 0x4004E284, "internal 2": 0x4004E2BC, "internal read": 0x4004E2F8, "internal write": 0x4004E330,
         "internal size": 0x4004E368, "flash read": 0x4004E3F0, "flash write": 0x4004E4AC,
         "lens start": 0x4013BF8C, "lens start 2": 0x4013BF4C, "lens park": 0x4017C358, "lens park 2": 0x4017C57C,

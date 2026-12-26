@@ -4,6 +4,7 @@
 
     py san_check.py UPDATE.bin ... [--only NAME ...] [--jobs N]        any of the cameras; 40 minutes for all
     py san_check.py UPDATE.bin ... --record "reason"        accept the present results as the new reference
+    py san_check.py UPDATE.bin --patch MY.json              does a changed firmware still work? See san_patch.py
 
 Two kinds of runs:
   exact   Not in real time, so every run is the same to the last instruction. The results are compared with golden.json, layer
@@ -14,6 +15,9 @@ Two kinds of runs:
 
 After every run, whatever it was for, the anomaly checks look for a stopped or crashed processor, access to memory that does
 not exist, interrupts nobody takes, endless polling, new made-up answers, stuck picture work and errors of the movie encoder.
+
+With --patch the reference is the original firmware: differences are listed, but only anomalies, a failed live run and changes that
+nothing used count as bad. The camera was set up with the original, as if it had been updated afterwards.
 
 golden.json holds only hashes, counts and register addresses, nothing of the firmware. A reference is not proof that something
 is right, only that it is as before. (The idea of recorded layers is om-emu's.)
@@ -26,13 +30,16 @@ import json
 import multiprocessing
 import os
 import pickle
+import struct
 import sys
 import tempfile
 import time
 import traceback
 
+import san_patch
 import san_probe
 import xz2_boot as x
+import xz2_card
 import xz2_movie
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -90,9 +97,9 @@ def anomalies(m, known=()):
 DATE = 1356998400                                           # 1 January 2013: exact runs always start then
 
 
-def new_camera(model, data, kept, live=False):
+def new_camera(model, data, kept, live=False, card=None):
     """kept: the memories that outlive the camera's power, {"parts": .., "backup": ..}; they are changed."""
-    m = x.LabCamera(*data, parts=kept["parts"], card=x.blank_card(), live=live, model=model)
+    m = x.LabCamera(*data, parts=kept["parts"], card=card or x.blank_card(), live=live, model=model)
     kept["parts"] = m.parts
     m.set_date(DATE, kept["backup"])
     return m
@@ -101,6 +108,13 @@ def new_camera(model, data, kept, live=False):
 def load(path):
     with open(path, "rb") as f:
         return pickle.load(f)
+
+
+def changed_camera(model, data, start, live=False):
+    """The set-up camera with this firmware, which may be a changed one."""
+    kept = load(start)
+    san_patch.into_flash(model, kept["parts"], data[1:])
+    return new_camera(model, data, kept, live)
 
 
 def first_start(model, data, path):
@@ -113,10 +127,11 @@ def first_start(model, data, path):
         pickle.dump(kept, f)
 
 
-def exact(name, model, data, start):
+def exact(name, model, data, start, patches=()):
     """One exact run, as {layer: list}."""
     _, length, actions = EXACT[name]
-    m = new_camera(model, data, load(start))
+    m = changed_camera(model, data, start)
+    audit = san_patch.Audit(m, patches) if patches else None
     for ms, what, value, *held in actions:
         if what == "press":
             m.press(value, ms, *held)
@@ -143,7 +158,7 @@ def exact(name, model, data, start):
         "made up": sorted([hex(at), hex(a)] for at, a in m.guessed),
     }
     odd = anomalies(m, None)
-    return layers, odd, x.render(shot)
+    return layers, odd, x.render(shot), audit and (audit.ran, audit.read)
 
 
 def compare(old, new):
@@ -160,14 +175,14 @@ def compare(old, new):
 
 
 def job(args):
-    name, model, data, start, folder = args
+    name, model, data, start, folder, patches = args
     t = time.time()
     try:
-        layers, odd, picture = exact(name, model, data, start)
+        layers, odd, picture, used = exact(name, model, data, start, patches)
         picture.save(os.path.join(folder, name + ".png"))
-        return name, layers, odd, time.time() - t
+        return name, layers, odd, time.time() - t, used
     except Exception:
-        return name, None, [traceback.format_exc()], time.time() - t
+        return name, None, [traceback.format_exc()], time.time() - t, None
 
 
 # ---- live runs ----------------------------------------------------------------------------------------------------
@@ -176,7 +191,7 @@ class Live:
     """A camera as the window has it, at the speed of a real one or as fast as this PC can."""
     def __init__(self, model, data, start):
         self.data = data
-        self.m = new_camera(model, data, load(start), live=True)
+        self.m = changed_camera(model, data, start, live=True)
         self.wait(6000)
 
     def wait(self, ms, paced=False):
@@ -313,6 +328,112 @@ def live_sleep(c):
     return f"asleep after {slept / 1000:.0f} s, woken by MENU; after {left['seconds']} s of sleep it switches off"
 
 
+def live_modes(c):
+    """A high-speed burst, an exposure bracket, a white balance bracket, and JPEG Edit > Trim."""
+    from PIL import Image
+
+    def shoot(ms, wait):
+        before = len(c.files())
+        c.m.press("half", c.m.ms + 1, ms + 1200)
+        c.m.press("shutter", c.m.ms + 1000, ms)
+        c.wait(ms + wait)
+        out = []
+        for _, data in c.files()[before:]:
+            image = Image.open(io.BytesIO(data))
+            image.load()
+            out.append((image.size, image.convert("RGB").resize((8, 6), Image.BOX).getpixel((6, 5))))        # a grey place
+        return out
+
+    def keys(text):
+        for key in text.split():
+            c.wait(int(key)) if key.isdigit() else c.press(key)
+
+    c.m.PICTURE = BIRD
+    keys("ok down right right ok 500")                      # drive mode: high-speed
+    burst = shoot(1000, 9000)
+    must(6 <= len(burst) <= 20, f"{len(burst)} pictures in a second of high-speed shooting")
+    must(all(size == (1920, 1440) for size, _ in burst), "high-speed pictures have the wrong size")
+    must(all(100 < v < 230 for _, grey in burst for v in grey), f"high-speed pictures show {burst[0][1]} for grey")
+    keys("menu down right down ok right" + " down" * 6 + " ok menu menu menu 600 half 900 ok right ok 500")       # 3f 1.0EV, then BKT, next to high-speed
+    three = shoot(300, 7000)
+    must(len(three) == 3, f"{len(three)} pictures in an exposure bracket")
+    dark, light = three[1][1][1] / three[0][1][1], three[2][1][1] / three[0][1][1]
+    must(dark < 0.85 and light > 1.05, f"the exposure bracket is {dark:.2f} and {light:.2f} times as bright")
+    keys("menu down right down ok right up up up up up up ok down right down down ok menu menu menu 600 half 900")         # off; WB A3f/4
+    warm = shoot(300, 8000)
+    must(len(warm) == 3, f"{len(warm)} pictures in a white balance bracket")
+    tint = [grey[0] / grey[2] for _, grey in warm]
+    must(tint[1] > tint[0] * 1.05 and tint[2] < tint[0] * 0.95, "the white balance bracket has the tints " + ", ".join(f"{v:.2f}" for v in tint))
+    before = len(c.files())
+    keys("play 1500 ok 500 ok 700 down down ok 800 ok 1500")
+    seen = x.render(x.snapshot(c.m)).convert("L").resize((8, 6)).getpixel((3, 3))
+    keys("ok 6000")
+    must(len(c.files()) == before + 1, "Trim did not save a picture")
+    image = Image.open(io.BytesIO(c.files()[-1][1]))
+    image.load()
+    must(seen > 60, "the preview of Trim is dark")
+    return f"{len(burst)} high-speed pictures, exposure x {dark:.2f} and {light:.2f}, warmer and cooler, trimmed to {image.width} x {image.height}"
+
+
+def swap(c, name):
+    c.m.insert_card(None)
+    c.wait(1500)
+    if not c.m.model.get("card at start"):
+        c.m.insert_card(name and xz2_card.new(name))
+    else:                                                   # the battery out and in
+        c.m.uc.going = False
+        c.m = new_camera(c.m.model, c.data, {"parts": c.m.parts, "backup": c.m.backup}, True, xz2_card.new(name))
+        c.wait(5000)
+    c.wait(3500)
+
+
+def format_card(c, name):
+    """The camera finds a card without a file system and formats it; then it must be the file system for its size."""
+    swap(c, name + "-blank")
+    for key, ms in (("down", 600), ("ok", 900), ("up", 600), ("ok", 6000)):
+        c.press(key, 130, ms)
+    system, sector = xz2_card.CARDS[name][3], c.m.card[0:512]
+    must(sector[510:] == b"\x55\xaa", f"{name} was not formatted")
+    start = struct.unpack_from("<I", sector, 454)[0] if sector[446] in (0, 0x80) and sector[450] else 0
+    boot = c.m.card[start * 512:start * 512 + 512]
+    must(system.upper().encode() in (boot[3:8], boot[54:59], boot[82:87]), f"{name} was formatted, but not with {system}")
+
+
+def live_cards(c):
+    """Photos on an SDHC and an SDXC card, both changed while the camera is on; cards that the camera formats; a locked card."""
+    from PIL import Image
+
+    def shoot():
+        before = len(c.files())
+        c.m.press("half", c.m.ms + 1, 2000)
+        c.m.press("shutter", c.m.ms + 1100, 300)
+        c.wait(7000)
+        for _, data in c.files()[before:]:
+            Image.open(io.BytesIO(data)).load()
+        return len(c.files()) - before
+
+    for name in ("sdhc-32g", "sdxc-64g"):
+        swap(c, name)
+        must(shoot() == 1, f"no photo on {name}")
+    for name in ("sdhc-8g", "sdxc-128g", "sd-2g"):
+        format_card(c, name)
+        must(shoot() == 1, f"no photo on {name}, formatted by the camera")
+    swap(c, None)
+    disk = xz2_card.new("sdhc-8g")
+    disk.locked, was = True, disk.pack()
+    c.m.insert_card(disk)
+    c.wait(2500)
+    must(shoot() == 0 and disk.pack() == was, "a locked card was written to")
+    return "photos on SDHC and SDXC; SDHC, SDXC and SD formatted by the camera; nothing written to a locked card"
+
+
+def live_xd(c):
+    """The mju 7000 formats two xD cards and a microSD card in the adapter."""
+    for name in ("xd-16m", "xd-2g", "microsdhc-8g"):
+        format_card(c, name)
+    return "xD 16 MB, xD 2 GB and microSDHC formatted by the camera"
+
+
 def live_job(args):
     name, model, data, start, known = args
     c, text = None, ""
@@ -334,7 +455,8 @@ def separate(jobs):
     return cf.ProcessPoolExecutor(jobs, mp_context=multiprocessing.get_context("spawn"), max_tasks_per_child=1)
 
 
-LIVE = {"photo": live_photo, "movie": live_movie, "exposure": live_exposure, "speed": live_speed, "sleep": live_sleep}
+OTHER = {"xd": "mju 7000"}                                  # live runs that are not the XZ-2's
+LIVE = {"photo": live_photo, "movie": live_movie, "exposure": live_exposure, "modes": live_modes, "cards": live_cards, "xd": live_xd, "speed": live_speed, "sleep": live_sleep}
 
 
 def main():
@@ -343,8 +465,11 @@ def main():
     ap.add_argument("--only", nargs="+", choices=[*EXACT, *LIVE], metavar="NAME", help="some of: " + ", ".join([*EXACT, *LIVE]))
     ap.add_argument("--jobs", type=int, default=max(1, min(4, (os.cpu_count() or 2) - 1)), help="runs at a time; each needs about 1 GB of memory")
     ap.add_argument("--record", metavar="REASON", help="write golden.json; the reason is kept in it")
+    ap.add_argument("--patch", action="append", default=[], metavar="FILE", help="a patch file or changed update file for the one camera given")
     ap.add_argument("--pictures", metavar="FOLDER", help="keep the last screen of every exact run here")
     a = ap.parse_args()
+    if a.patch and (a.record or len(a.firmware) != 1):
+        ap.error("--patch goes with one update file, and not with --record")
     golden = {"runs": {}, "history": []}
     if os.path.exists(GOLDEN):
         with open(GOLDEN, encoding="utf-8") as f:
@@ -357,37 +482,54 @@ def main():
         except (OSError, ValueError) as e:
             sys.exit(f"{path}: {e}")
         firmware[model["name"]] = model, data
+    original, patches, used = dict(firmware), [], []
+    if a.patch:
+        try:
+            model, data, patches, said = san_patch.load(a.firmware[0], a.patch)
+        except (OSError, ValueError) as e:
+            sys.exit(str(e))
+        firmware[model["name"]] = model, data
+        print(*said, sep="\n", flush=True)
     with tempfile.TemporaryDirectory() as folder, separate(a.jobs) as pool, separate(1) as alone:
         pictures = a.pictures or folder
         os.makedirs(pictures, exist_ok=True)
         starts = {n: os.path.join(folder, n) for n in firmware}
         print("setting up new cameras, which can take 20 minutes with an XZ-10 and a few without", flush=True)
-        setups = {pool.submit(first_start, model, data, starts[n]): n for n, (model, data) in firmware.items()}
+        setups = {pool.submit(first_start, model, data, starts[n]): n for n, (model, data) in original.items()}
         for f in cf.as_completed(setups):
             f.result()
             print(f"  {setups[f]} ready after {time.time() - t0:.0f} s", flush=True)
         print(f"first power-on done, {time.time() - t0:.0f} s", flush=True)
         wanted = [n for n in EXACT if EXACT[n][0] in firmware and (not a.only or n in a.only) and (movies or n != "xz2-movie")]
-        todo = [(n, *firmware[EXACT[n][0]], starts[EXACT[n][0]], pictures) for n in wanted]
+        todo = [(n, *firmware[EXACT[n][0]], starts[EXACT[n][0]], pictures, patches) for n in wanted]
         if not movies:
             print("movies are not checked: pip install -r requirements-movies.txt", flush=True)
         new = {}
         for f in cf.as_completed([pool.submit(job, t) for t in todo]):
-            name, layers, odd, took = f.result()
+            name, layers, odd, took, touched = f.result()
+            used += [touched] if touched else []
             if layers:
                 new[name] = layers
                 old = golden["runs"].get(name)
-                if not a.record:
+                if a.patch:
+                    print(f"     {name} differs from the original in", "; ".join(compare(old, layers)) or "nothing", flush=True)
+                elif not a.record:
                     odd += compare(old, layers) if old else ["not in golden.json yet: use --record"]
             bad += bool(odd)
             print(f"{'BAD ' if odd else 'good'} {name} ({took:.0f} s)", *("\n       " + o for o in odd), flush=True)
-        if "XZ-2" in firmware and not a.record:
+        if not a.record:
             known = [p for run in golden["runs"].values() for p in run["made up"]]
             for name in LIVE:
-                if (not a.only or name in a.only) and (movies or name != "movie"):          # one at a time, with the PC to itself
-                    name, text, odd = alone.submit(live_job, (name, *firmware["XZ-2"], starts["XZ-2"], known)).result()
+                camera = OTHER.get(name, "XZ-2")
+                if camera in firmware and (not a.only or name in a.only) and (movies or name != "movie"):   # one at a time, with the PC to itself
+                    name, text, odd = alone.submit(live_job, (name, *firmware[camera], starts[camera], known)).result()
                     bad += bool(odd)
                     print(f"{'BAD ' if odd else 'good'} live {name}: {text}", *("\n       " + o for o in odd), flush=True)
+    for i, p in enumerate(p for p in patches if p["in"] == "main"):
+        ran, read = (sum(u[k][i] for u in used) for k in (0, 1))
+        bad += not (ran or read)
+        print("good" if ran or read else "BAD ", f"change at 0x{p['at']:X}{' (' + p['note'] + ')' if p['note'] else ''}:",
+              f"run {ran} times, read {read} times" if ran or read else "nothing used it, so it was not tested")
     if a.record and not bad:
         changed = sorted(n for n in new if golden["runs"].get(n) != new[n])
         golden["runs"].update(new)

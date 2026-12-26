@@ -127,9 +127,10 @@ def sensor_frame(name, picture, sixths=0):
     return pack12(raw)
 
 
-@functools.lru_cache(2)
-def developed_frame(name, picture, sixths=0):
-    return develop(sensor_frame(name, picture, sixths))
+@functools.lru_cache(3)
+def developed_frame(name, picture, sixths=0, balance=(1.0, 1.0)):
+    """balance: more or less red and blue than suits the scene."""
+    return develop(sensor_frame(name, picture, sixths), BALANCE * (balance[0], 1, balance[1]))
 
 
 def brighter(image, sixths):

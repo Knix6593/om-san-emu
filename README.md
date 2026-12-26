@@ -34,20 +34,22 @@ numbers come from the firmware.*
 | Start-up | Cold boot to the shooting screen, including the real lens start-up |
 | Controls | Every button, dial, ring and switch is mapped, and the touch screen works |
 | Shooting | Metering, autofocus, zoom, taking a photo, saving JPEG and RAW (ORF), playback with zoom, RAW Data Edit |
+| Drive modes | Sequential and high-speed bursts, self-timer, brackets for exposure, white balance, ISO, flash and art filters, all picture formats |
+| JPEG Edit | Trim, Aspect and Resize. Shadow Adj and Redeye Fix save a copy that looks the same; e-Portrait finds no face |
+| White balance | Presets and brackets colour the photos; live view stays neutral |
 | Second processor | Runs its own stabiliser program and talks to the main one; the picture itself does not shake |
-| Storage | SD card and internal memory, using the firmware's own file system code |
+| Storage | SD (FAT16), SDHC (FAT32) and SDXC (exFAT) cards from 256 MB to 128 GB and internal memory, using the firmware's own file system code. Cards can be changed while it is on, formatted by the camera, or locked |
 | Sound | Beeps, shutter and slideshow music as WAV files; voice memo recording |
 | USB | Appears as a mass-storage disk to a virtual computer, which copies the photos |
 | Video out | HDMI (1080i tested) and analogue AV |
-| Movies | Full HD and HD at 30 pictures a second with sound: recording to MOV files, playback with pause, wind and rewind |
+| Movies | Full HD and HD at 30 pictures a second with sound: recording to MOV files, playback with pause, wind and rewind. Needs [an extra package](#movies-need-ffmpeg-which-is-not-included) |
 | Exposure | Shutter time, aperture, sensitivity and the grey filter make photos, movies and live view lighter or darker |
 | Accessory port | VF-2, VF-3 and VF-4 viewfinders |
 | Power | Falls asleep after a minute, any button wakes it, off after 5 minutes of sleep; holding playback switches it on without the lens |
-| Movies | Full HD and smaller, recording and playback. Needs [an extra package](#movies-need-ffmpeg-which-is-not-included) |
 
 **Not done:** the Wi-Fi SD cards
-FlashAir and Eye-Fi, the effect of colour settings and art filters on the picture, noise and depth of field, digital stabilisation of movies, JPEG Edit (its result stays black
-or unchanged), MTP, printing, writing to the camera over USB, HDMI copy protection,
+FlashAir and Eye-Fi, the look of picture modes and art filters, the brightness steps of the ISO bracket, the light of the flash, noise and depth of field, digital
+stabilisation of movies, face detection, MTP, printing, writing to the camera over USB, HDMI copy protection,
 accessories other than viewfinders.
 
 ## The program for Windows
@@ -112,6 +114,8 @@ The window shows only the controls that the camera has. Each camera keeps its ow
 - **Sleep:** after a minute without a key the camera sleeps with its lens out. Any button wakes it; after 5 minutes it switches off. When off, hold P for a
   second to look at pictures without the lens coming out.
 - **Movies** (if included): click the red button to start and to stop. In playback, OK plays and pauses, left and right wind.
+- **Card menu:** a new card of any size the camera takes, one without a file system that the camera must format, or an image of a whole card. The card
+  in the camera can be saved as an image, which other programs open too. See [Cards](#cards).
 - **Panel on the right:** front controls, cables, viewfinder, card, what is in front of the lens (colour bars or a bird, light, distance), and saving your photos.
 - **If it gets stuck,** take out the battery and switch it on again.
 
@@ -146,11 +150,31 @@ connected unless you give a hold time:
 | `--press av@8000` | analogue video cable |
 | `--press vf4@3000 --press vf-button@4000+150` | viewfinder (`vf2`, `vf3`, `vf4`) and its button |
 | `--no-card` | use internal memory; photos go to `shot/internal/` |
+| `--card sdxc-64g` | another card, or an image file; add `--locked` for the lock switch |
 | `--light 40000` | scene brightness |
 | `--picture images/bird.png` | photograph this image instead of the test chart |
 | `--jammed-lens` | see the camera's own error handling |
 
 ![USB, HDMI, AV, viewfinder, internal memory and jammed lens](images/connections.png)
+
+## Cards
+
+| Camera | Takes |
+|---|---|
+| XZ-2, XZ-10, SZ-12 | SD, SDHC, SDXC |
+| SP-600UZ | SD, SDHC. The camera looks for a card only when it starts |
+| mju 7000 | xD, and microSD or microSDHC in the adapter that came with it. Also only when it starts |
+
+SD up to 2 GB has FAT16, SDHC FAT32 and SDXC exFAT. xD cards never grew beyond 2 GB, so they have FAT12 or FAT16. A new card takes hardly any room on your PC, whatever
+its size: only what is on it is kept.
+
+```
+py xz2_card.py                                   the cards there are
+py xz2_card.py sdhc-32g card.img                 an empty one as an image file
+py xz2_card.py --extract photos card.img         the files on one, also on an image of a real card
+```
+
+The cameras format blank cards themselves, except the SP-600UZ, which stays at "BUSY".
 
 ## The other cameras: work in progress
 
@@ -160,8 +184,8 @@ All of them open in the window like the XZ-2, and use the same names for `--pres
 py xz2_boot.py SAN_E_541_1100_0000_0000.bin --live --camera-ms 9000 --press menu@6000 --out sz12
 ```
 
-The XZ-10 has a newer chip, the SZ-12 the same generation as the XZ-2, the SP-600UZ an older one, and the
-mju 7000 (2009, sold in America as Stylus 7000) one older still. On these last three the lens is not modelled: its start-up is skipped. The [notes on the family](docs/sanyo-family.md) say what differs.
+The XZ-2 has the sixth generation of Sanyo's chip (EV6), the XZ-10 the seventh, the SZ-12 the fifth, the SP-600UZ the fourth and the
+mju 7000 (2009, sold in America as Stylus 7000) the third. On these last three the lens is not modelled: its start-up is skipped. The [notes on the family](docs/sanyo-family.md) say what differs.
 
 ![The XZ-10's live view and menu](images/xz10.png)
 ![The SZ-12's live view and menu](images/sz12.png)
@@ -170,21 +194,50 @@ mju 7000 (2009, sold in America as Stylus 7000) one older still. On these last t
 
 ## Other Sanyo-built cameras
 
-[The Sanyo family](docs/sanyo-family.md) compares twelve models from the C-3020Z to the XZ-10. Two tools do this for any other file.
+[The Sanyo family](docs/sanyo-family.md) compares twelve models from the C-3020Z to the XZ-10. Three tools do this for any other file.
 They only read it.
 
 ```
 py san_survey.py XZ2.bin OTHER.bin        a first look: shared code, kernel, registers, a trial start
 py san_port.py XZ2.bin OTHER.bin          where everything the emulator needs is in the other firmware
+py san_generations.py A.bin B.bin C.bin   what the chip generations have in common: code, hardware registers, text
 ```
+
+## Trying a changed firmware
+
+A change can be a small patch file or a whole changed update file. Either is applied in memory only; your update file stays as it is.
+
+```
+py san_patch.py SAN_E_531_1300_0000_0000.bin CHANGED.bin -o my.json     what differs, as a patch file
+py camera_gui.py SAN_E_531_1300_0000_0000.bin --patch my.json           use the camera with it
+py san_check.py SAN_E_531_1300_0000_0000.bin --patch my.json            does everything still work?
+```
+
+In the window it is **File > Try a changed firmware**. It gets its own copy of settings and card, so it cannot spoil yours.
+Every byte to be replaced must be as the patch says, or nothing is applied. `san_check.py` also says if a run never reached a change, because then it was not tested.
+`san_patch.py` describes the patch file. It warns about a wrong checksum in an update file, and corrects the one of a changed menu language, without which every text reads "NO FONT".
+
+**A good run is no permission to flash.** The emulator imitates parts of the camera and guesses others.
+
+## Looking inside
+
+`san_debug.py` has breakpoints, single steps, traces, watched memory and registers, and can call routines of the firmware:
+
+```
+py san_debug.py SAN_E_531_1300_0000_0000.bin wait:3000 press:menu wait:800 shot:menu.png
+py san_debug.py SAN_E_531_1300_0000_0000.bin "break:power off" press:power wait:3000 stack
+```
+
+Without commands it asks for them; `help` lists them all. A session is the same every time, with or without breakpoints. A script fails with an error
+code if an `expect:` is not met. For instructions in plain text: `py -m pip install capstone`.
 
 ## Checking changes
 
 `san_check.py` runs every camera through start and menus, and the XZ-2 also through photo, movie, touch and mode changes. These runs are identical every
 time, so screens, files, flash writes and register use are compared with `golden.json`. Then it checks in real time that photos show
-their scene, movies decode completely and play at the right pace, the camera falls asleep and wakes,
-and it keeps up. After every run it looks for signs of
-trouble, such as interrupts nobody answers. It takes about 45 minutes for all five, half of it for the XZ-10's first-time setup; give it the files you have.
+their scene, movies decode completely and play at the right pace, bursts, brackets and JPEG Edit do what they should, cards of all kinds work and are formatted properly,
+the camera falls asleep and wakes, and it keeps up. After every run it looks for signs of
+trouble, such as interrupts nobody answers. It takes about 50 minutes for all five, half of it for the XZ-10's first-time setup; give it the files you have.
 
 ```
 py san_check.py SAN_E_531_1300_0000_0000.bin SAN_E_546_1101_0000_0000.bin SAN_E_541_1100_0000_0000.bin SAN_E_432_1101_0000_0000.bin SAN_E_392_1100_0000_0000.bin
@@ -210,7 +263,7 @@ This work was done with AI assistance: Claude, by Anthropic, wrote the code and 
 1. Start and menus on the older cameras: mju 1060, FE-370, SP-550UZ, SP-310, C-5060WZ
 2. Then each camera's own functions: photos, movies, lens, live view
 3. A firmware from outside this group, to see how far the design carries
-4. JPEG Edit, and what the colour settings do
+4. The look of picture modes and art filters
 
 ## Credits
 

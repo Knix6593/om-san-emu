@@ -18,7 +18,7 @@ a = Analysis(
     pathex=[top],
     binaries=[(f, "unicorn/lib") for f in emulator],
     datas=[(os.path.join(SPECPATH, "icon.png"), "packaging"), (os.path.join(top, "images", "bird.png"), "images"), (os.path.join(top, "LICENSE"), ".")],
-    hiddenimports=["san_controls", "san_models", "san_probe", "xz2_image", "xz2_movie", "xz2_sound", "xz2_stabiliser", "PIL._tkinter_finder"] + collect_submodules("unicorn") + (collect_submodules("av") if movies else []),
+    hiddenimports=["san_controls", "san_models", "san_patch", "san_probe", "xz2_card", "xz2_image", "xz2_movie", "xz2_sound", "xz2_stabiliser", "PIL._tkinter_finder"] + collect_submodules("unicorn") + (collect_submodules("av") if movies else []),
     excludes=["capstone", "setuptools", "pkg_resources"] + ([] if movies else ["av"]),
 )
 exe = EXE(

@@ -68,6 +68,7 @@ import time
 import wave
 
 import san_models
+import xz2_card
 from unicorn import UC_ARCH_ARM, UC_HOOK_BLOCK, UC_HOOK_CODE, UC_HOOK_INTR, UC_HOOK_MEM_UNMAPPED
 from unicorn import UC_MODE_ARM, UC_PROT_ALL, Uc, UcError
 from unicorn import arm_const as A
@@ -91,6 +92,7 @@ CLOCK = INPUTS + 0x80                                    # date and time: +0 new
 STATS = 0xF0050000                                       # metering: grids of contrast and brightness, written to RAM
 ENGINE, ENGINE_IRQ = 0xF0180000, 28                      # image processor: 8 channels, one hex digit each
 RESIZER, RESIZER_IRQ = 0xF01A0000, 29
+DEVELOP = 0xF0110000                                        # raw development
 TIMING = 0xF0100000                                      # sensor timing generator
 ZOOM_MOTOR, ZOOM_IRQ = 0xF0090000, 17                    # DC motor drive; position is counted from its encoder pulses
 AUDIO, AUDIO_IRQ = 0xF0150000, 38                          # plays a ring of sound from RAM; DAC and amplifier at +0x1000
@@ -712,6 +714,8 @@ class XZ2:
                 return self.reg[a] & mask
             self.guessed[self.at_pc(), a] += 1
             return (~self.reg[a], self.reg[a])[n // 8 % 2] & mask
+        if a >> 12 == 0xF0118:                              # raw development: read before changing single bits, never waited for
+            return 0
         key = self.at_pc(), a                               # not understood: if the firmware seems to wait for it, try values
         n, last = self.repeat.get(key, (0, 0))
         n = n + 1 if self.ms - last < 5 else 1              # reading it once per frame is not waiting
@@ -912,23 +916,32 @@ class XZ2:
                 self.picture(dst, size, out)
 
     def cut_out(self, R, src, pic):
-        """Playback zoom: a piece of a picture in RAM, enlarged or reduced by the scaler's two factors (0x2000 = 1)."""
+        """Playback zoom and the previews of Trim and Aspect: a piece of a picture in RAM, enlarged or reduced by the scaler's two
+        factors (0x2000 = 1). It can halve the columns while reading, and reduce once more from the first size to the third."""
         reg = self.reg.get
         fx, fy = (reg(SCALER + i, 0) / 0x2000 for i in (0x100, 0x104))
         at = min((a for a, p in self.pictures.items() if a <= src < a + p["size"][0] * p["size"][1] * 2
                   and p["size"][0] * 2 == reg(R + 0x14, 0) * 4), default=None)              # the lowest: right tiles are listed too
-        if at is None or reg(R + 0xC, 0) & 0x700000 or not (0.05 < fx < 8 and 0.05 < fy < 8):       # or columns halved: a whole picture
+        if at is None or not (0.05 < fx < 8 and 0.05 < fy < 8):
             return False
         (w, h), pitch, mask = self.pictures[at]["size"], reg(R + 0x14, 0) * 4, reg(ENGINE + 0x10, 0)
+        halved, wide = 2 if reg(R + 0xC, 0) & 0x700000 else 1, reg(SCALER + 8, 0) & 0xFFFF
+        if halved == 2:
+            last = reg(SCALER + 0x1F0, 0)
+            if reg(SCALER + 0xF8, 0) >> 9 & 1 and last & 0xFFFF and last >> 16:
+                fx, fy, wide = fx * wide / (last & 0xFFFF), fy * (reg(SCALER + 8, 0) >> 16) / (last >> 16), last & 0xFFFF
+            if src - at < 16 * pitch and (src - at) % pitch < 32 and reg(R, 0) * 2 > w - 32:        # the whole picture, see _scale
+                return False
+            fx *= 2
         for n in range(8):
             b = ENGINE + 0x100 * (n + 1)
             dst, oh, step = reg(b + 0x80, 0) * 4 % RAM, reg(b + 0x10, 0) & 0x1FFF, reg(b + 0x14, 0) * 4
-            if mask >> 4 * n & 1 and dst and oh > 15 and step > 31 and dst + oh * step <= RAM and pitch == w * 2 and oh * fy < h * 0.9:
+            if mask >> 4 * n & 1 and dst and oh > 15 and step > 31 and dst + oh * step <= RAM and pitch == w * 2 and (oh * fy < h * 0.9 or halved == 2):
                 import numpy as np
                 from xz2_image import resize
                 y, x = divmod(src - at, pitch)
-                x = x // 4 * 2 + max(0, reg(R + 0x50, 0) - 1)
-                ow = min(step // 2, reg(SCALER + 8, 0) & 0xFFFF) // 2 * 2
+                x = x // 4 * 2 + max(0, reg(R + 0x50, 0) - 1) * halved
+                ow = min(step // 2, wide) // 2 * 2
                 box = min(x, w - ow * fx), min(y, h - oh * fy)
                 if min(box) < -2 or at + h * pitch > RAM:
                     return False
@@ -1277,12 +1290,19 @@ class Camera(XZ2):
         uc.reg_write(A.UC_ARM_REG_PC, self.lr())
 
 
+LOCKED = -14                                                # answer of the card calls: write-protected
+
+
 class Store:
     """A block device at the firmware's lowest read/write calls: r0 sector, r1 count, r2 buffer. 1 = success.
     With "device first": r0 device, r1 sector, r2 buffer, r3 count, and the size comes with the disk's imagined shape."""
     def __init__(self, m, name, data, sectors):
         self.m, self.name, self.data, self.sectors, self.log = m, name, data, sectors, []
         self.first = m.model.get("device first", False)
+
+    def insert(self, disk):
+        """Another card, or None for an empty slot."""
+        self.data, self.sectors = disk, len(disk) // 512 if disk is not None else 0
 
     def _span(self):
         lo, n = (self.m.r(1), self.m.r(3)) if self.first else (self.m.r(0), self.m.r(1))
@@ -1296,6 +1316,8 @@ class Store:
         return 1 if span else -10
 
     def write(self):
+        if getattr(self.data, "locked", False):
+            return LOCKED
         span = self._span()
         if span:
             self.data[span] = bytes(self.m.uc.mem_read(self.m.r(2), span.stop - span.start))
@@ -1303,6 +1325,8 @@ class Store:
 
     def fill(self):
         """One sector's worth of data, repeated."""
+        if getattr(self.data, "locked", False):
+            return LOCKED
         span = self._span()
         if span:
             self.data[span] = bytes(self.m.uc.mem_read(self.m.r(2), 512)) * ((span.stop - span.start) // 512)
@@ -1321,8 +1345,12 @@ class Store:
         if self.first and op == 0:
             self.m.uc.mem_write(at, self.shape())
             return 1
-        value = {0x100: bytes(8), 0x101: struct.pack("<I", 0x100), 0x103: b"\x00XZXZ2LAB" + bytes(7),
-                 0x10F: struct.pack("<I", 8192)}.get(op, bytes(4))      # identity, plain SD type, erase unit
+        if self.first and op == 2 and self.data is not None:
+            self.m.uc.mem_write(at, xz2_card.order(self.data))
+            return 1
+        # 0x101 what it is: 0x100 SD, 0x101 SDHC, 0x111 SDXC (0x200 would be MMC)
+        value = {0x100: bytes(8), 0x101: struct.pack("<I", getattr(self.data, "kind", 0x100)), 0x103: b"\x00XZXZ2LAB" + bytes(7),
+                 0x10F: struct.pack("<I", 8192)}.get(op, bytes(4))      # identity, erase unit
         self.m.uc.mem_write(at, value)
         return 1
 
@@ -1496,31 +1524,29 @@ class UsbCore:
         else:
             return self.say("disk never became ready")
         last, block = struct.unpack(">II", (yield from self.scsi([0x25] + [0] * 9, 8))[0])
-        self.disk = disk = bytearray((last + 1) * block)
-        self.say(f"disk {name[8:32].decode('latin-1').strip()}, {len(disk) >> 20} MB")
+        self.disk = disk = xz2_card.Disk(last + 1)
+        disk.partial = True                                 # says what has not been read yet
+        self.say(f"disk {name[8:32].decode('latin-1').strip()}, {len(disk) >> 20:,} MB")
 
         def fetch(at, count):
             for a in range(at, at + count, 64):
                 n = min(64, at + count - a)
                 data, status = yield from self.scsi([0x28, 0, *struct.pack(">IBH", a, 0, n), 0], n * 512)
                 if status or len(data or b"") != n * 512:
-                    return self.say(f"read error at sector {a}")
+                    self.say(f"read error at sector {a}")
+                    return False
                 disk[a * 512:(a + n) * 512] = data
+            return True
 
-        yield from fetch(0, 1)
-        start = struct.unpack_from("<I", disk, 454)[0]
-        yield from fetch(start, 1)
-        boot = start * 512
-        if disk[boot + 54:boot + 58] != b"FAT1":
-            return self.say("no FAT12 or FAT16 volume on it")
-        per, reserved, fats, entries = struct.unpack_from("<BHBH", disk, boot + 13)
-        size = struct.unpack_from("<H", disk, boot + 22)[0]
-        head = reserved + fats * size + entries // 16
-        yield from fetch(start, head)
-        table = disk[boot + reserved * 512:boot + (reserved + size) * 512]
-        used = len(table.rstrip(b"\0")) * 2 // (4 if disk[boot + 58:boot + 59] == b"6" else 3) + 1         # clusters
-        yield from fetch(start + head, used * per)
-        files = card_files(disk)
+        while True:
+            try:
+                files = card_files(disk)
+                break
+            except xz2_card.Missing as part:
+                at, n = part.args
+                if not (yield from fetch(at // 512, n // 512)):
+                    return
+        disk.partial = False
         self.say(f"copied {len(files)} file{'s' * (len(files) != 1)}, {sum(map(len, files.values())):,} bytes")
 
 
@@ -1711,7 +1737,7 @@ class LabCamera(Camera):
         self.standins, self.frames, self.sensor, self.keys = collections.Counter(), 0, sensor, []
         self.frame_ms, self.wheel = 0, 0
         self.raw_at = self.raw_first = self.tile = self.developed = self.last_band = None      # the photo being developed
-        self.raw_column, self.bases, self.small = 0, {}, (None, None)
+        self.raw_column, self.bases, self.small, self.binned = 0, {}, (None, None), None
         self.exposures, self.sensor_regs = [], {}
         self.metered, self.shot, self.taken, self.planned = self.LEVEL, 0, 0, None          # light in live view; sixths of a stop the next and the last photo are off
         zoom = self.model["zoom"]
@@ -1751,13 +1777,33 @@ class LabCamera(Camera):
         for name in ("1", "2", "read", "write", "fill", "3", "4", "5", "6", "size", "query"):
             self._replace(self.places.get("internal " + name), "internal memory", getattr(self.internal, name, None) or (lambda: 1))
         self.fixed[0xF00A3004] = lambda: int(self.card is None)             # card-detect switch
-        if card is not None:
-            slot = Store(self, "card", card, len(card) // 512)
-            self.card_log = slot.log
-            for name in ("1", "read", "write", "fill", "2", "size", "3", "query"):
-                self._replace(self.places["card " + name], "card", getattr(slot, name, None) or (lambda: 1))
-        for what, there in (("card present", card is not None), ("card speed", 3), ("xD card present", 0)):         # "device first" only
-            self._replace(self.places.get(what), "card", lambda there=there: int(there))
+        slot = self.slot = Store(self, "card", card, len(card) // 512 if card is not None else 0)
+        self.card_log = slot.log
+        for name in ("1", "read", "write", "fill", "2", "size", "3", "query", "again"):
+            do = {"3": self.card_lock}.get(name) or getattr(slot, name, None) or (lambda: 1)
+            self._replace(self.places.get("card " + name), "card", do)
+            self._replace(self.places.get("xD card " + name), "card", do)
+        is_xd = lambda: getattr(self.card, "kind", 0) == xz2_card.XD                   # the rest: "device first" only
+        self._replace(self.places.get("card present"), "card", lambda: int(self.card is not None and not is_xd()))
+        self._replace(self.places.get("xD card present"), "card", lambda: int(is_xd()))
+        self._replace(self.places.get("card speed"), "card", lambda: 0)
+        self._replace(self.places.get("card adapter"), "card", lambda: int(self.card is not None and not is_xd()))
+        if self.places.get("factory update"):
+            # A camera whose settings were never touched by the factory looks for an update on a locked card, and stops with "FIRM UP ERR"
+            def sold(uc, at, size, _):
+                if getattr(self.card, "locked", False):
+                    uc.reg_write(A.UC_ARM_REG_R0, 0)
+                    uc.reg_write(A.UC_ARM_REG_PC, self.lr())
+            self.hook("factory update", sold)
+
+    def insert_card(self, card):
+        """Put in another card while the camera is on, or take it out (None)."""
+        self.card = card
+        self.slot.insert(card)
+
+    def card_lock(self):
+        """The little switch on the side of an SD card."""
+        return LOCKED if getattr(self.card, "locked", False) else 1
 
     def _replace(self, at, name, fn):
         if at is None:
@@ -1916,7 +1962,7 @@ class LabCamera(Camera):
         if self.lens:
             self._barrel()
         if self.live and self.sensor and self.ms % 4 == 0:
-            plan = self.PICTURE, self.var("exposure"), self.var("exposure", 4), self.var("iris position")
+            plan = self.PICTURE, self.var("exposure"), self.var("exposure", 4), self.var("iris position"), self.balance()
             if plan != self.planned:                        # the exposure is set: have the picture ready before the shutter closes
                 self.planned, self.shot = plan, self.shot_off()
                 self.prepare()
@@ -2061,6 +2107,16 @@ class LabCamera(Camera):
         time, gain = self.var("exposure") / 1000, self.var("exposure", 4) / 100
         return self.sixths(self.SCENE * time * gain * self.aperture(), 1) if time > 0 and gain > 0 else 0
 
+    def balance(self):
+        """How red and blue are weighted in development, against what suits the scene. 0xF0113494 and 0xF0113498 have it for four kinds of
+        pixels, 0x100 = 1. Automatic white balance does not see the scene's colour here; so what it settles on counts as right."""
+        if not self.places.get("white balance"):
+            return 1.0, 1.0
+        gains, right = (self.reg.get(DEVELOP + 0x3494, 0) & 0xFFFF, self.reg.get(DEVELOP + 0x3498, 0) >> 16), (484, 408)
+        if self.uc.mem_read(self.place("white balance"), 1)[0] == 0:
+            right = self.var("white balance found") & 0xFFFF, self.var("white balance found", 8) & 0xFFFF
+        return tuple(round(v / r * 32) / 32 if 0x40 < v < 0x1000 and 0x40 < r < 0x1000 else 1.0 for v, r in zip(gains, right))
+
     def sensor_gain(self):
         """Register 9, 11 bits, as in Sony's sensors; 208 is the least the camera uses, ISO 100."""
         return 1840 / (2048 - max(208, min(2040, self.sensor_regs.get(9, 208) | self.sensor_regs.get(10, 0) << 8)))
@@ -2120,7 +2176,7 @@ class LabCamera(Camera):
     def prepare(self):
         """Have the raw frame of the present scene ready before the shutter is pressed."""
         if self.live and self.sensor:
-            WORKERS.submit(image().developed_frame, *scene(self.PICTURE), self.shot)
+            WORKERS.submit(image().developed_frame, *scene(self.PICTURE), self.shot, self.balance())
 
     def _scale(self):
         if self.reg.get(ENGINE + 0x10, 0) == 1:             # the image processor stores the sensor's raw frame
@@ -2131,23 +2187,28 @@ class LabCamera(Camera):
                 self.taken = self.shot_off()
                 raw = image().sensor_frame(*scene(self.PICTURE), self.taken)
                 ctypes.memmove(self.host + at, raw.ctypes.data, raw.nbytes)
+            elif pitch == BINNED_LINE:
+                self.taken = self.shot_off()
             return
         super()._scale()
 
     def raw_tile(self, at):
-        """The resizer starts to read raw data. The first tile is in the top corner: column 0, or 1776 if it has a margin on the left."""
+        """The resizer starts to read raw data. The first tile is in the top corner: column 0, or that of the right half if it has a margin
+        on the left. The halves are 2208 columns wide, or 2336 for one art filter; two filters let the right one start 8 columns later."""
         import numpy as np
         if self.raw_at is not None and 0 <= at - self.raw_at < RAW_LINE * image().RAW_H and at != self.raw_first:
             self.raw_column = (at - self.raw_at) % RAW_LINE
             return
-        self.raw_column = 1776 * 3 // 2 if self.reg.get(RESIZER + 0x250, 0) > 1 else 0
+        self.binned = None
+        width, margin = self.reg.get(RESIZER + 0x200, 0), self.reg.get(RESIZER + 0x250, 0)
+        self.raw_column = (image().RAW_W - width + 8 * (margin == 3)) * 3 // 2 if margin > 1 else 0
         self.raw_at, self.raw_first = at - self.raw_column, at
         self.bases, self.last_band = {}, None
         raw, own = np.frombuffer(self.ram, np.uint8)[self.raw_at:self.raw_at + RAW_LINE * image().RAW_H], (*scene(self.PICTURE), self.taken)
         if np.array_equal(raw[::4093], image().sensor_frame(*own).reshape(-1)[::4093]):
-            self.developed = WORKERS.submit(image().developed_frame, *own)
+            self.developed = WORKERS.submit(image().developed_frame, *own, self.balance())
         else:                                               # not from the sensor just now: a RAW file being edited
-            self.developed = WORKERS.submit(image().develop, raw.copy().reshape(-1, RAW_LINE))
+            self.developed = WORKERS.submit(image().develop, raw.copy().reshape(-1, RAW_LINE), image().BALANCE * (self.balance()[0], 1, self.balance()[1]))
 
     def band(self):
         """One step of the resizer, told apart by its settings. Raw data is developed in overlapping tiles by way of a ring
@@ -2159,6 +2220,13 @@ class LabCamera(Camera):
         if reg(RESIZER + 0x20, 0) & 1 and mask & 0x1000 and reg(RESIZER + 0x344, 0) - reg(RESIZER + 0x340, 0) == RAW_LINE // 4:
             self.raw_tile(first) if self.tile != first or not reg(RESIZER + 0x20, 0) & 0x10 else None
             self.tile = first
+        if self.sensor and reg(RESIZER + 0x20, 0) & 1 and mask & 0x1000 and reg(RESIZER + 0x344, 0) - reg(RESIZER + 0x340, 0) == BINNED_LINE // 4:
+            # High-speed bursts: the sensor adds up 3 x 3 pixels, which gives 1328 x 994. No raw data is kept, so none is put into memory.
+            if self.binned != first:                        # a new pass over one of the frames
+                self.binned, self.bases, self.last_band, self.raw_column = first, {}, None, 0
+                self.developed = WORKERS.submit(image().developed_frame, *scene(self.PICTURE), self.taken or 0, self.balance())
+        elif self.binned:
+            self.binned = "read"                            # its last strips are still to come
         if self.developed is None or not reg(RESIZER + 0x20, 0) & 0x10:
             return
         if self.pictures and self.near(reg(R + 0x140, 0) * 4 % RAM):       # playback: see _scale
@@ -2188,12 +2256,14 @@ class LabCamera(Camera):
         if ring[0] <= src < ring[1]:            # from the ring buffer: a tile of the developed picture
             full = self.developed.result()
             W, H = image().W, image().H
-            left = 1908 if self.raw_column else 0           # right tiles start there
+            left = self.raw_column * 2 // 3 + 132 if self.raw_column else 0          # the developed part starts there
             for at, w, h, step in out:
                 fw, fh = step // 2, round(step / 2 * H / W)
+                if self.binned:                             # stretched to the screen's 720 columns, for one
+                    fh = round(985 * 0x2000 / reg(SCALER + (0x104 if sizes[0][0] == w else 0x10C), 0x2000))
                 base = self.bases.get(step)
                 if base is None or not 0 <= at - base < step * fh:
-                    base = self.bases[step] = round((at - left * fw / W * 2) / 0x100) * 0x100       # first tile, first line
+                    base = self.bases[step] = at if self.binned else round((at - left * fw / W * 2) / 0x100) * 0x100       # first tile, first line
                 y, x = divmod(at - base, step)
                 whole = self.sized(full, fw, fh)
                 w = min(w, fw - x // 2)
@@ -2224,7 +2294,7 @@ class LabCamera(Camera):
         return self.small[1]
 
 
-RAW_LINE = 5976                                             # bytes
+RAW_LINE, BINNED_LINE = 5976, 1992                          # bytes
 
 
 def image():
@@ -2310,46 +2380,12 @@ def blank_fat(sectors, start, per_cluster, fat_sectors, kind, code, data=None):
     return data
 
 
-def blank_card():
-    """256 MB, FAT16."""
-    return blank_fat(0x80000, 0x80, 16, 128, b"FAT16   ", 6)
+def blank_card(name="sd-256m"):
+    """A new card: 256 MB, FAT16, or another one from xz2_card.py."""
+    return xz2_card.new(name)
 
 
-def card_files(disk):
-    """{path: bytes} of everything on a FAT12 or FAT16 volume."""
-    boot = struct.unpack_from("<I", disk, 454)[0] * 512
-    if disk[510:512] != b"\x55\xaa" or disk[boot + 54:boot + 58] != b"FAT1":
-        return {}
-    per, reserved, fats, entries = struct.unpack_from("<BHBH", disk, boot + 13)
-    wide, cluster, fat = disk[boot + 58:boot + 59] == b"6", per * 512, boot + reserved * 512
-    root = fat + fats * struct.unpack_from("<H", disk, boot + 22)[0] * 512
-    data = root + entries * 32
-
-    def chain(c):
-        out = []
-        while 2 <= c < (0xFFF0 if wide else 0xFF0) and len(out) < 0x10000:
-            out.append(bytes(disk[data + (c - 2) * cluster:data + (c - 1) * cluster]))
-            if wide:
-                c = struct.unpack_from("<H", disk, fat + 2 * c)[0]
-            else:
-                c = struct.unpack_from("<H", disk, fat + c * 3 // 2)[0] >> 4 * (c & 1) & 0xFFF
-        return b"".join(out)
-
-    def walk(table, prefix):
-        for i in range(0, len(table), 32):
-            e = table[i:i + 32]
-            if e[0] == 0:
-                break
-            if e[0] in (0xE5, 0x2E) or e[11] & 8:
-                continue
-            name = e[:8].decode("latin-1").rstrip() + ("." + e[8:11].decode("latin-1") if e[8:11].strip() else "")
-            first, size = struct.unpack_from("<HI", e, 26)
-            if e[11] & 0x10:
-                yield from walk(chain(first), prefix + name.strip() + "/")
-            else:
-                yield prefix + name.strip(), chain(first)[:size]
-
-    return dict(walk(bytes(disk[root:data]), ""))
+card_files = xz2_card.files                                 # {path: bytes} of everything on a card
 
 
 def palette(m=None, overlay=0):
@@ -2523,6 +2559,9 @@ def main():
                     help="override the power-on reason passed to the main task (experimental)")
     ap.add_argument("--live", action="store_true", help="much faster, but no two runs are exactly the same")
     ap.add_argument("--no-card", action="store_true", help="empty card slot")
+    ap.add_argument("--card", metavar="CARD", help="a new card, see xz2_card.py for the names, with -blank for one that is not formatted; "
+                         "or an image file of a card. It is not changed, --out saves the files")
+    ap.add_argument("--locked", action="store_true", help="the card's lock switch is on")
     ap.add_argument("--light", type=float, default=1500, help="scene brightness: 30 dark room, 1500 indoors (default), 40000 sun")
     ap.add_argument("--picture", metavar="FILE", help="photograph this image instead of the test chart, e.g. images/bird.png")
     ap.add_argument("--jammed-lens", action="store_true", help="the zoom motor does not turn")
@@ -2542,6 +2581,8 @@ def main():
         presses.append((kind, n, int(ms), int(held or 0)))
     if a.picture and not os.path.isfile(a.picture):
         ap.error(f"--picture {a.picture}: no such file")
+    if a.card and a.card.removesuffix("-blank") not in xz2_card.CARDS and not os.path.isfile(a.card):
+        ap.error(f"--card {a.card}: expected an image file or one of {', '.join(xz2_card.CARDS)}")
     if bool(a.nd1) != bool(a.nd2):
         ap.error("give both --nd1 and --nd2, or neither")
     with open(a.image, "rb") as f:
@@ -2568,8 +2609,13 @@ def main():
         while first.ms < 8000 and time.time() < until and first.stop_reason == "time limit":     # settings are saved by then
             first.run(60, first.blocks + 1_000_000, until_ms=8000)
         print(f"first power-on     {first.ms} ms, {sum(x['op'] == 'write' for x in first.flash_log)} flash writes")
+        card = None if a.no_card else blank_card() if not a.card else xz2_card.Disk.load(a.card) if os.path.isfile(a.card) else blank_card(a.card)
+        if card:
+            if a.card and not os.path.isfile(a.card) and a.card.removesuffix("-blank") not in model["cards"]:
+                ap.error(f"the {model['name']} takes no {xz2_card.CARDS[a.card.removesuffix('-blank')][0]}. It takes {', '.join(model['cards'])}")
+            card.locked = a.locked
         m = LabCamera(image, *nd, parts=first.parts, start_mode=a.start_mode, period=a.period,
-                      card=None if a.no_card else blank_card(), live=a.live, lens=not a.jammed_lens, sensor=not a.real_sensor, model=model)
+                      card=card, live=a.live, lens=not a.jammed_lens, sensor=not a.real_sensor, model=model)
         for kind, n, ms, held in presses:
             if n is None:
                 m.press(kind, ms, held)

@@ -64,7 +64,8 @@ noise filter in place. Resizer +0x40C & 0x700000 = columns halved while reading.
 
 In playback the decoder writes a ring of lines and the resizer follows in bands (JPEG +0x10 pulse and image processor
 +0x20 = next band) to 1984 x 1488, then 640 x 480 placed 40 pixels in on a 720 x 480 frame.
-Playback zoom cuts its piece from that 1984 x 1488 copy: resizer source address, +0x450 first column, and the scaler's factors.
+Playback zoom cuts its piece from that 1984 x 1488 copy: resizer source address, +0x450 first column, and the scaler's factors. The previews of Trim and Aspect
+do the same with a full-size picture, with halved columns and the third size.
 
 ## Imaging blocks
 - **0xF0100000 sensor timing.** +4 low 14 bits clocks per line - 1; +0x20 high 13 bits lines - 1; +0x48 exposure start
@@ -72,7 +73,15 @@ Playback zoom cuts its piece from that 1984 x 1488 copy: resizer source address,
   +0x598/+0x59C panel line and field. 72 MHz assumed, which gives 30 fps live view and 120 fps autofocus. Mode variable
   0x6FE36B9C.
   Bit 23 of +0 (movie modes 5 and 7): eight short vertical periods make one frame, and +0x594 counts on through them.
-- **Exposure.** Planned for a photo: 0x6FE0AAC4 microseconds, 0x6FE0AAC8 gain x 100.
+- **Exposure.** Planned for a photo: 0x6FE0AAC4 microseconds, 0x6FE0AAC8 gain x 100. For the frame being taken, which differs in an
+  exposure bracket: 0x6FE0AA30 and 0x6FE0AA34. The photos' Exif data agrees with these.
+- **White balance.** Gains used in raw development: red in the low half of 0xF0113494, blue in the high half of 0xF0113498 (0x100 = 1; the other
+  halves are green). Setting 0x6FE1D473: 0 automatic, 1 sun, 2 bulb, 4 clouds, 8 shade, 12 fluorescent. The gains before bracketing are
+  at 0x6FE0ABC4 and 0x6FE0ABCC. The automatic gets no colour information here, so the emulator takes its result as right.
+- **High-speed bursts.** The sensor adds up 3 x 3 pixels: 1328 x 994, 1992 bytes a line. That is developed to 1312 x 985 through a
+  ring buffer in strips, once for the screen and once for the file, then enlarged to 1920 x 1440.
+- **Raw tiles.** A photo is developed in two halves, normally from columns 0 and 1776, each 2208 wide. Two art filters differ: one
+  uses halves of 2336, one starts the right half 8 columns later, works at 4096 x 3072 and blends a pyramid of ten sizes.
 - **0xE1E02300 sensor serial bus.** Chip 0x81, 16-bit register numbers: 0x0B exposure lines, 0x0D extra frames, 0x09/0x0A gain
   (gain = 2048 / (2048 - x), 208 = ISO 100). The gain for the next frame is sent by interrupt 64 (0xA8488), once per frame.
 - **0xF0190000 display.** +0x70 to +0x7C the picture buffers, +0x80 pitch in words, +0xA0/+0xA4 the picture's window: start
@@ -126,7 +135,14 @@ Playback zoom cuts its piece from that 1984 x 1488 copy: resizer source address,
 - One block layer for all: device 0x0B card slot, 0x32 internal memory, 0x63 flash. Return value 1 = good.
 - Card: init 0xB89C, read 0xB8CC, write 0xB914, fill 0xB95C, erase 0xB9A4, size 0xB9E4, write protect 0xBA1C, info
   0xBA74. Card-detect switch 0xF00A3004 bit 0 (1 = empty). Mount 0x3A612C: 1 good, 0 unformatted, negative = faults.
-- FAT12/16/32 and exFAT strings are present; only a FAT16 card has been tested.
+- Tested with FAT16, FAT32 and exFAT, from 256 MB to 128 GB; `fsck` finds no fault on cards that the camera wrote to or formatted.
+- What kind of card it is: info with operation 0x101 (0xDC18, 0x187EC). 0x100 SD, 0x101 SDHC, 0x111 SDXC (above 0x4000000 sectors), 0x200 MMC.
+- Locked: the write-protect check returns -14, as does a write. The driver's own -3 is translated at 0xB808. The camera shows "Write Protect". A locked card
+  without photos then works for playback and menus. With photos on it the emulated camera switches itself off after about two seconds. That is the firmware's own
+  decision here; whether a real one does it is not known.
+- **Update from a card:** at start (0x61C95C), a locked card and settings byte +0x155 at 0x6FE09234 equal to 3 make the camera look for
+  `FIRMWARE\FIRMWARE.BIN` (0x35FDEC) and update itself (0x35FAF0), or show "FIRM UP ERR". An empty settings store (0xFF) counts as 3, so it is probably how the
+  factory did it. The name appears a second time at 0x39D140. The emulator skips this check.
 - Internal memory: init 0xBAF4, read 0xBBA4, write 0xBC04, sync 0xBC64, open 0xBC9C, close 0xBCF4, size 0xBD84. 20 MB in
   flash partition 0x69. The camera formats it as partition type 4 at sector 0x37, FAT12, 32 sectors per cluster, 512
   root entries.
@@ -258,6 +274,9 @@ registers 0 to 10: the boot loader's command to start the touch program, whose r
 | 126 | HDMI |
 
 ## Not understood or not modelled
+- ISO bracket: one exposure, three files with the right ISO in their Exif data. How the brightness is raised was not found; it is
+  not among the registers that change (0xF0112610, 0xF0117018 and others look like noise reduction).
+
 Most of the raw development registers (0xF0110000), HDMI copy protection, MTP and
 printing, USB writes, wireless flash, the stabiliser's filter unit, switch bit 9. After
 power-off the emulated lens stops at 473 instead of 427; not investigated.

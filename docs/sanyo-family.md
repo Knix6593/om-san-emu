@@ -5,27 +5,99 @@ from the update files; nothing was checked on real cameras.
 
 ## The files
 
-| File | Camera | Chip in the text | Processor | Container |
-|---|---|---|---|---|
-| `c3020.bin` | C-3100Z / C-3020Z | SX374 | **SPARC**, big-endian | not scrambled |
-| `c4000.bin` | C-4100Z / C-4000Z | SX575 | **SPARC**, big-endian | not scrambled |
-| `c5060.bin` | C-5060WZ | SX756 | ARM, no memory protection set up | not scrambled |
-| `SAN_E_269` | SP-310 (sister of the SP-350) | SX854 | ARM | scrambled |
-| `SAN_E_321` | SP-550UZ | SG155 | ARM | scrambled |
-| `SAN_E_372` | FE-370 / X-880 / C-575 | SG274 | ARM | scrambled |
-| `SAN_E_371` | mju 1060 / Stylus 1060 | SG351 | ARM | scrambled |
-| `SAN_E_392` | mju 7000 / Stylus 7000 | SG357 | ARM | scrambled |
-| `SAN_E_432` | SP-600UZ | SG474 | ARM | scrambled |
-| `SAN_E_541` | SZ-12 | SG576 | ARM | scrambled, five records |
-| `SAN_E_546` | XZ-10 | SG754 ("EV7") | ARM | scrambled, 256-byte record headers, program packed with LZSS |
-| `SAN_E_531` | XZ-2, the reference ("EV6") | | ARM | scrambled |
+| File | Camera | Year | Program | Chip | Processor | Cards | Container |
+|---|---|---|---|---|---|---|---|
+| `c3020.bin` | C-3100Z / C-3020Z | about 2002 | SX374 | SX3 | **SPARC**, big-endian | SmartMedia | not scrambled |
+| `c4000.bin` | C-4100Z / C-4000Z | 2002 | SX575 | SX5 | **SPARC**, big-endian | SmartMedia | not scrambled |
+| `c5060.bin` | C-5060WZ | 2003 | SX756 | SX7 | ARM, version 4 instructions only, no memory protection | xD, CompactFlash | not scrambled |
+| `SAN_E_269` | SP-310 (sister of the SP-350) | 2005 | SX854 | SX8 | ARMv5TE | xD | scrambled |
+| `SAN_E_321` | SP-550UZ | 2007 | SG155 | **EV1** (EV1MSS11) | ARMv5TE | xD | scrambled |
+| `SAN_E_372` | FE-370 / X-880 / C-575 | 2008 | SG274 | **EV2** (EV2LA) | ARMv5TE | xD, microSD in an adapter | scrambled |
+| `SAN_E_371` | mju 1060 / Stylus 1060 | 2008 | SG351 | **EV3** (EV3MA) | ARMv5TE | xD, microSD in an adapter | scrambled |
+| `SAN_E_392` | mju 7000 / Stylus 7000 | 2009 | SG357 | **EV3** (EV3XA) | ARMv5TE | xD, microSD in an adapter | scrambled |
+| `SAN_E_432` | SP-600UZ | 2010 | SG474 | **EV4** (EV4X1) | ARMv5TE | SD, SDHC | scrambled |
+| `SAN_E_541` | SZ-12 | 2012 | SG576 | **EV5** (EV5XA) | ARMv5TE | SD, SDHC, SDXC | scrambled, five records |
+| `SAN_E_531` | XZ-2, the reference | 2012 | SG655 | **EV6** (EV6XA) | ARMv5TE | SD, SDHC, SDXC | scrambled |
+| `SAN_E_546` | XZ-10 | 2013 | SG754 | **EV7** | ARMv5TE | SD, SDHC, SDXC | scrambled, 256-byte record headers, program packed with LZSS |
+
+The names in brackets are from a list of spare parts. The text of the XZ-2 and XZ-10 says "EV6X" and "EV7X" itself. The first digit of a program's code is the
+generation in every case. Other cameras in that list: SZ-10, SZ-14, Nikon P500, L120 and L310 (EV5XA); SZ-16, Pentax WG-2 and X-5 (EV6XA).
+ARMv5TE: eight memory-protection regions and the instructions CLZ and BLX, as in an ARM946E-S. An SP-550UZ gave exactly that processor's number.
 
 The C-3020Z and C-4000Z are from before Sanyo changed to ARM. They share nothing with the rest and would need another
 processor core as well as another set of devices, so they are out of reach for this emulator.
 
-## Shared code
+## The generations: what they have in common
 
-How much of the code of the camera on the left is also in the one above, in percent (`san_port.py --family`):
+`san_generations.py` compares all of them. How much of the camera on the left is also in the one above, in percent.
+
+**Code**, without registers, addresses and the stack. About 5 means nothing in common:
+
+| | C-5060 | SP-310 | SP-550 | FE-370 | 1060 | 7000 | SP-600 | SZ-12 | XZ-2 | XZ-10 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| C-5060 (SX7) |  | 30 | 16 | 10 | 10 | 10 | 6 | 5 | 5 | 5 |
+| SP-310 (SX8) | 25 |  | 32 | 18 | 19 | 17 | 11 | 8 | 8 | 7 |
+| SP-550 (EV1) | 11 | 26 |  | 35 | 35 | 32 | 22 | 15 | 12 | 11 |
+| FE-370 (EV2) | 6 | 13 | 31 |  | 79 | 64 | 32 | 22 | 16 | 15 |
+| 1060 (EV3) | 5 | 10 | 24 | 60 |  | 75 | 26 | 17 | 13 | 12 |
+| 7000 (EV3) | 4 | 9 | 20 | 45 | 70 |  | 33 | 21 | 16 | 14 |
+| SP-600 (EV4) | 3 | 5 | 13 | 21 | 23 | 31 |  | 37 | 24 | 23 |
+| SZ-12 (EV5) | 2 | 3 | 8 | 13 | 14 | 18 | 34 |  | 37 | 36 |
+| XZ-2 (EV6) | 1 | 3 | 5 | 8 | 9 | 11 | 18 | 31 |  | 61 |
+| XZ-10 (EV7) | 1 | 3 | 5 | 8 | 8 | 10 | 17 | 29 | 60 |  |
+
+**Hardware registers** that the programs name:
+
+| | C-5060 | SP-310 | SP-550 | FE-370 | 1060 | 7000 | SP-600 | SZ-12 | XZ-2 | XZ-10 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| C-5060 (SX7) |  | 8 | 8 | 13 | 13 | 19 | 20 | 21 | 16 | 17 |
+| SP-310 (SX8) | 4 |  | 76 | 70 | 66 | 34 | 28 | 21 | 20 | 21 |
+| SP-550 (EV1) | 4 | 81 |  | 85 | 80 | 34 | 30 | 20 | 20 | 21 |
+| FE-370 (EV2) | 5 | 53 | 61 |  | 93 | 49 | 34 | 21 | 22 | 22 |
+| 1060 (EV3) | 4 | 41 | 48 | 77 |  | 56 | 37 | 23 | 24 | 25 |
+| 7000 (EV3) | 5 | 19 | 18 | 36 | 49 |  | 70 | 52 | 46 | 48 |
+| SP-600 (EV4) | 5 | 14 | 14 | 22 | 28 | 60 |  | 68 | 62 | 62 |
+| SZ-12 (EV5) | 5 | 10 | 8 | 13 | 16 | 41 | 63 |  | 87 | 75 |
+| XZ-2 (EV6) | 3 | 8 | 8 | 12 | 16 | 33 | 52 | 79 |  | 82 |
+| XZ-10 (EV7) | 3 | 7 | 7 | 10 | 14 | 30 | 45 | 60 | 71 |  |
+
+**What this says:**
+
+- **Processor and system stayed the same from EV1 to EV7:** the same kind of ARM core, and the same real-time kernel, developed further. Its tables have the same record sizes in all of
+  them (0x74 bytes for a task, 0x34 and 0x2C for other things), used equally often. From EV4 on a wrong number gives error -35 instead of -10. So a new generation means other devices
+  around the same processor. The SP-310 (SX8) has the same processor and nearly EV1's hardware, but its kernel was not recognised this way.
+- **The hardware has three families,** and the borders are not where the names are:
+  1. SX8, EV1, EV2 and the small EV3 (mju 1060): 66 to 93 % of the older one's registers are in the newer one.
+  2. The big EV3 (mju 7000) and EV4: 70 %. The two EV3 chips have only 49 to 56 % in common, less than the mju 7000 with the SP-600UZ.
+  3. EV5, EV6 and EV7: 75 to 87 %.
+- **EV5 brought the last big change of the system:** new interrupt controller (0xE1E00200 instead of 0xF0040000) and a new block at 0xF00F0000. EV4 already
+  had the memory copier (0xF0160000), the second processor and the blocks 0xE0500000 and 0xF00C0000.
+- **Code ages faster than hardware.** Neighbours share 31 to 79 % of the code, two generations apart 17 to 36 %, and between EV3 and EV7 8 to 14 %.
+- **The XZ-2 and XZ-10 are nearly the same program:** 94 % of the text and 61 % of the code, although the chips differ. SZ-12 and XZ-2 share more hardware (87 %) but less
+  code (37 %): another product line.
+- **The compiler or its settings changed** between EV1 and EV2 and between EV3 and EV4: registers are used and saved in another way. (The XZ-10 names Green Hills' linker.) The XZ-2 also seems to
+  be compiled differently from its neighbours: plain instructions are only 38 % alike with the XZ-10, without registers 61 %. That is why carrying addresses over
+  (`san_port.py`) works worse than the common code would allow.
+- **The FAT code is bought:** all have a copyright of Tokyo Electron Device beside it, 2003 on EV1, 2003-2004 on EV2 and EV3, 2005 on EV4, 2009-2010 with exFAT on EV5 to EV7.
+  That is exactly where SDXC support begins.
+
+| | EV1 | EV2, small EV3 | big EV3 | EV4 | EV5 | EV6 | EV7 |
+|---|---|---|---|---|---|---|---|
+| Program is at | 0x40000000 | 0x40000000 | 0x40000000 | 0x40000000 | 0 | 0 | 0 |
+| Interrupts | 0xF0040000, 32 lines | same | same | same | 0xE1E00200, more than 120 lines | same | same |
+| Keys, clock, battery | helper processor | helper processor | helper processor | on the chip, power chip | same, I2C clock | same | same, other addresses |
+| Second ARM for the stabiliser | not seen | not seen | mailbox 0xA0000000 | its block 0xA00E0000 is used | same | yes, running | not seen, step motors |
+| Display | old | old | old, 4-bit overlay | old, 240 lines | new | new | new |
+| I2C | not looked at | not looked at | through the helper | NEC style | Samsung style | Samsung style | another one, two ports |
+| Memory copier | none | none | none | 0xF0160000 | same | same | also two-dimensional |
+| State in the emulator | tasks start | tasks start | menus, live view | menus | menus, live view | nearly all | menus, live view |
+
+**For the emulator:** the order of least work is within a family. The EV5 and EV7 cameras gain most from what the XZ-2 has. A finished mju 1060 would carry the FE-370,
+SP-550UZ and SP-310 most of the way. The mju 7000 and SP-600UZ help each other with photos.
+
+### Plain instructions
+
+The older comparison, which matters for finding addresses (`san_port.py --family`):
 
 | | C-5060 | SP-310 | SP-550 | FE-370 | 1060 | 7000 | SP-600 | SZ-12 | XZ-2 | XZ-10 |
 |---|---|---|---|---|---|---|---|---|---|---|
@@ -120,6 +192,13 @@ camera says where each one is wired; a camera without a control has no entry, an
 | JPEG decoder | same, but its interrupt is 32, not 30. Menus are JPEG pictures; their background is decoded a few lines at a time |
 | Image stabiliser | a mailbox at 0xA0000000 instead of shared memory |
 | Fonts | the language must match a text label in flash sector 0x16600 (`LANG=`), or every text reads "NO FONT". Emulator and set-up take care of it |
+
+### Cards of the mju 7000
+
+It takes xD cards, and microSD in the adapter MASD-1 that fits into the xD slot. The firmware asks first whether there is an SD or xD card, then whether that is
+the adapter (0x40059AF4), and has two sets of routines (0x4004DC64 on for xD, 0x4004DF64 on for SD). For formatting it asks for the layout with operation 2: 11 words
+with heads, sectors, start, clusters, folder entries. The layouts of all xD sizes from 1 MB to 2 GB are in its code (0x400B0A14); the emulator uses those numbers. Like the SP-600UZ it looks for a
+card only at start; on the real one the slot is behind the battery's door. The FE-370 and mju 1060 should be the same, the SP-550UZ and SP-310 take xD only; `xz2_card.py` has both lists.
 
 ### The helper processor
 
