@@ -47,7 +47,7 @@ link at 0xE1E02400 (commands 0x78000000 and 0x7C000000, reply marked 0x53), filt
   Low-level driver 0x3EB44-0x3FF50, bad-block table magic `REPL`, string `TSBPARTI` at 0xB059F8. Format through ioctl
   0x2082/0x2084 (0x1D65C -> 0x1BBF8). The emulator serves partitions at the calls below; the chip is not modelled.
 - Calls (device 0x63): read 0xB5FC, write 0xB64C (r1 partition, r2 sector, r3 count, [sp] buffer), size 0xB724, ioctl
-  0xB794 (0x2001 sector size, 0x2003 address of preloaded calibration).
+  0xB794 (0x2001 sectors in a block, 0x100; 0x2003 address of preloaded calibration).
 - The map is a table at 0xB955F8 of {id, partition, start, count}:
 
 | Id | Partition | Start sector | Content |
@@ -55,16 +55,50 @@ link at 0xE1E02400 (commands 0x78000000 and 0x7C000000, reply marked 0x53), filt
 | 0-3 | 0x68 | | settings and calibration |
 | 4 | 0x67 | | factory data (0x1C0 sectors) |
 | 7 | 0x6C | | |
-| 8 | 0x69 | 0 | internal memory, 0xA000 sectors |
+| 8 | 0x69 | 0 | main program, 0x7800 sectors reserved, after an update of a camera without a boot record |
 | 9 | 0x69 | 0xA000 | ND1 |
 | 0xB | 0x69 | 0x18600 | ND2 |
 | | 0x69 | 0x22E00 | user settings (menu, exposure, functions); losing them gives ISO 8000 and -3.0 EV |
 
-  Partition 0x65 holds boot info (`0IPI`) and 0x66 the main program; the latter is inferred from the updater.
+  Partition 0x65 holds the boot record (`0IPI`, see below). 0x66 is only used for a program whose header has `LOADADDRESS=`.
 - The boot loader, which is not in the update file, must leave partitions 0x68 + 0x6C at 0x6FFBF000 (with a `NAND`
   header at +0x1F800) and 0x67 at 0x6FF7F000. Without that the firmware computes a null pointer and overwrites itself.
 - Settings block = start of 0x68, 0x338 bytes: +0 checksum (sum of 16-bit halves from +4), +4 0xFFFFFFF0, +8 version 3,
   +0x2C language. Factory defaults are written by 0x620C18 on first power-on, which needs about 8 s of camera time.
+
+## Updating from a card
+Followed in the emulator from the first key to the restart, with the original v1.3 and with a changed one. Not on a camera.
+
+**Start:** playback, from shooting, with `\FIRMWARE\FIRMWARE.BIN` on the card (0x39D200, 0x39D140). The screen asks `FIRMWARE VERSION YES/NO` and names the version from
+the file. Left, OK. There is no check that the version is newer: going back works.
+
+**Checks,** in this order. `BAD FIRMWARE` is shown if one fails.
+
+| Check | Before anything is written? |
+|---|---|
+| header starts with `LENGTH=` and names `SG655` (0x35FDEC); otherwise the file is ignored | yes |
+| `SUM=` of the main record and of every record named in its header, a plain sum of bytes (0x35F104) | yes |
+| length of the file: all records with their 0x60-byte headers, rounded up to 16 | yes |
+| ND1's own sum: the 32-bit words of the record, without the one at 0x1FC, add up to that one (0x3A7A60 before, 0x3A7B90 after writing) | a wrong one was only refused after a write |
+
+There is no signature, and no encryption beyond the known scramble.
+
+**Writing** (0x35EC70, 0x360E88):
+
+| Order | What | Where |
+|---|---|---|
+| 1 | ND1 | 0x69 from 0xA000 |
+| 2 | ND2 | 0x69 from 0x18600, 0xA800 sectors at most, so never the user settings at 0x22E00 |
+| 3 | boot record: "being written" | 0x65 |
+| 4 | main program, in blocks of 0x100 sectors, each read back and compared (0x3608DC) | 0x69, from the sector in the boot record; 0 if there is none |
+| 5 | boot record: length, valid | 0x65 |
+
+- **Boot record,** first sector of 0x65: +0 `0IPI`, +0xC 0x0BADC0DE while a program is being written and 0 after, then two places for a program, at +0x10 for 0x66 and at +0x24 for 0x69:
+  start sector, length, bytes reserved, a word, and a byte for "valid".
+- **NPI** (12 bytes, `0ILN`, 0xC, 0xF0000C): the difference of the two words, 15 MB, is reserved for the program. v1.3 uses 11.6 MB.
+- **User settings survive.** Neither 0x22E00 nor the settings block in 0x68 is reset.
+- **Interrupted while the main program is written:** 0x0BADC0DE stays. The updater is part of the main program, so it is gone too. What the boot loader does then is not known.
+- **Not known:** the boot record of a real camera, and so where its program really is.
 
 ## ND1 and ND2
 - Sector 0 is a directory: 4-byte magic, u16 data start (sector + 0x20), u16 total sectors, then (size, start) pairs

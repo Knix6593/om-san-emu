@@ -30,10 +30,11 @@ import zipfile
 import san_controls
 import san_models
 import xz2_boot as x
+import san_update
 import xz2_card
 import xz2_sound
 
-VERSION = "0.13"
+VERSION = "0.14"
 SOURCE = "https://github.com/Knix6593/om-san-emu"
 HERE = getattr(sys, "_MEIPASS", os.path.dirname(os.path.dirname(os.path.abspath(__file__))))     # inside the .exe, or the main folder
 HOME = os.path.join(os.path.expanduser("~"), ".om-san-emu")
@@ -67,6 +68,9 @@ def save_state(model, records, parts, card, backup, patched=""):
     with zipfile.ZipFile(path + ".new", "w", zipfile.ZIP_DEFLATED, compresslevel=1) as z:
         for name, data, a, b in own_data(model, parts, records):
             z.writestr(name, bytes(data[a:b]))
+        if parts.get(0x65, b"")[:4] == b"0IPI":              # updated from a card: its resource records may be others than in the file
+            for (part, sector), r in zip(model["resources"], records):
+                z.writestr(f"record_{part:02X}_{sector:X}", bytes(parts[part][sector * 512:sector * 512 + len(r)]))
         z.writestr("card", card.pack())
         z.writestr("backup", bytes(backup))
         z.writestr("patches", patched)
@@ -89,7 +93,8 @@ def load_state(model, records, patched=""):
                 data = z.read(name)
                 parts[p][at:at + len(data)] = data
             for (part, sector), r in zip(model["resources"], records):        # an older version stored a little more or less around them
-                parts[part][sector * 512:sector * 512 + len(r)] = r
+                name = f"record_{part:02X}_{sector:X}"
+                parts[part][sector * 512:sector * 512 + len(r)] = z.read(name) if name in z.namelist() else r
         return parts, card, backup
     except (OSError, KeyError, ValueError, zipfile.BadZipFile):
         return None
@@ -166,6 +171,7 @@ class Runner:
         self.tell("state", "loading")
         try:
             import san_patch
+            self.path = path
             self.model, (self.image, *self.nd), changes, said = san_patch.load(path, patches)
         except ValueError as e:
             raise WrongFile(str(e)) from None
@@ -197,7 +203,12 @@ class Runner:
                 self.command(what, *a)
 
     def camera(self, woken=None):
-        m = self.m = x.LabCamera(self.image, *self.nd, parts=self.parts, card=self.card, live=True, model=self.model, woken=woken)
+        image = self.image
+        try:
+            image = self.parts and san_update.installed(self.model, self.parts, len(image)) or image
+        except ValueError as e:
+            self.tell("log", f"{e} The emulator starts the one from the file instead")
+        m = self.m = x.LabCamera(image, *self.nd, parts=self.parts, card=self.card, live=True, model=self.model, woken=woken)
         self.parts = m.parts
         m.set_date(calendar.timegm(time.localtime()), self.backup)
         self.last, self.usb_said, self.start, self.speed = None, 0, time.perf_counter(), (time.perf_counter(), 0)
@@ -314,6 +325,15 @@ class Runner:
         elif what == "lock":
             self.locked = self.card.locked = a[0]
             self.swap()
+        elif what == "update card":                         # patch files
+            if m and not m.off:
+                return self.tell("log", "Switch the camera off first")
+            try:
+                xz2_card.put(self.card, "FIRMWARE", "FIRMWARE.BIN", san_update.build(self.path, a[0]))
+            except (OSError, ValueError) as e:
+                return self.tell("log", f"No update was put on the card: {e}")
+            save_state(self.model, self.nd, self.parts, self.card, self.backup, self.patched)
+            self.tell("log", "The update is on the card. Switch on, press playback, then left (YES) and OK")
         elif what == "save card":
             self.card.save(a[0])
             self.tell("log", f"card saved as {a[0]}")
@@ -344,7 +364,7 @@ class Runner:
                 self.scene()
         elif what == "export":
             files = {f"card/{k}": v for k, v in x.card_files(self.card).items()}
-            files.update({f"internal/{k}": v for k, v in x.card_files(self.parts[0x69]).items()})
+            files.update({f"internal/{k}": v for k, v in x.card_files(self.parts[self.model["internal"][0]]).items()})
             for name, data in files.items():
                 to = os.path.join(a[0], *name.split("/"))
                 os.makedirs(os.path.dirname(to), exist_ok=True)
@@ -555,6 +575,10 @@ class Window:
         self.cards.add_command(label="New card without a file system...", command=lambda: self.new_card(self.model["cards"][-1] + "-blank"))
         self.cards.add_command(label="Insert a card image...", command=self.open_card)
         self.cards.add_command(label="Save this card as an image...", command=self.save_card)
+        if model["places"].get("flash room"):
+            self.cards.add_separator()
+            self.cards.add_command(label="Put the original update on this card", command=lambda: self.send("update card", []))
+            self.cards.add_command(label="Put an update with changes on this card...", command=self.changed_update)
         self.tk.title(f"om-san-emu: {model['name']}" + (" (changed firmware)" if self.patches else ""))
         self.c = self.T.Canvas(self.tk, width=1090 * k, height=712 * k, bg=BACK, highlightthickness=0)
         self.c.grid(row=0, column=0, padx=(8, 0), pady=(8, 0))
@@ -623,6 +647,12 @@ class Window:
         path = filedialog.askopenfilename(parent=self.tk, title="The image of a whole card", filetypes=(("Card image", "*.img *.dd *.bin"), ("All files", "*.*")))
         if path:
             self.new_card(os.path.abspath(path))
+
+    def changed_update(self):
+        from tkinter import filedialog
+        path = filedialog.askopenfilename(parent=self.tk, title="The changes", filetypes=(("Patch file", "*.json"), ("All files", "*.*")))
+        if path:
+            self.send("update card", [os.path.abspath(path)])
 
     def save_card(self):
         from tkinter import filedialog

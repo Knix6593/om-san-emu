@@ -15,8 +15,8 @@ the tool, or it was unsure.
   resources   (partition, sector) in flash of each resource record of the update file
   places   addresses in the firmware
   zeros    partitions that are zero in a new camera, not erased
-  internal    (partition, sectors) that are the internal memory: the start of partition 0x69 (entry 8 of its flash map), or
-           0x32 for a memory chip of its own, whose size is made up
+  internal    (partition, sectors) that are the internal memory: 0x32 for a place of its own, whose size is made up, or the start of
+           partition 0x69 (entry 8 of its flash map). On the XZ-2 an update writes the program there, so it cannot be that
   preloaded   (partition, sectors, address): what the boot loader, which is not in the update file, leaves in RAM
   older i2c   True: the I2C block is another one, see XZ2.i2c_older()
   older display   True: other places in the display's registers, see older_snapshot()
@@ -58,7 +58,7 @@ RESET = "menu:2500 ok:700 down:700 ok:900 ok:900 up:700 ok:2500 menu:1000"      
 XZ2 = {
     "name": "XZ-2", "update": "SAN_E_531_1300", "chip": "EV6",
     "sha256": "1552da3c0bb3d829a23f7c17426673e86fcaf33bee0cc714db9a1b6fac38479d",          # v1.3, main record
-    "start": 0, "vectors": 0, "helper": False, "records": ("ND1", "ND2"), "flash": "partitions", "resources": ((0x69, 0xA000), (0x69, 0x18600)), "internal": (0x69, 0xA000),
+    "start": 0, "vectors": 0, "helper": False, "records": ("ND1", "ND2"), "flash": "partitions", "resources": ((0x69, 0xA000), (0x69, 0x18600)), "internal": (0x32, 0xA000),
     "preloaded": ((0x68, 0x100, 0x6FFBF000), (0x6C, 0x100, 0x6FFDF000), (0x67, 0x1C0, 0x6FF7F000)),
     "places": {
         # kernel
@@ -70,7 +70,7 @@ XZ2 = {
         # flash, one level above the chip
         "flash read": 0xB5FC, "flash write": 0xB64C, "flash size": 0xB724, "flash query": 0xB794,
         "flash 1": 0xB2B8, "flash 2": 0xB30C, "flash 3": 0xB350, "flash 4": 0xB504, "flash 5": 0xB54C, "flash 6": 0xB5A4,
-        "flash 7": 0xB69C, "flash 8": 0xB764,
+        "flash 7": 0xB69C, "flash 8": 0xB764, "flash room": 0xB6E4,
         # internal memory and card, lowest level
         "internal 1": 0xBAF4, "internal 2": 0xBB4C, "internal read": 0xBBA4, "internal write": 0xBC04, "internal 3": 0xBC64,
         "internal 4": 0xBC9C, "internal 5": 0xBCF4, "internal 6": 0xBD3C, "internal size": 0xBD84,

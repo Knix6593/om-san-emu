@@ -1247,9 +1247,10 @@ class Camera(XZ2):
             parts = blank_flash(self.model, (nd1, nd2))
         self.parts, self.flash_log, self.start_mode = parts, [], start_mode
         self.READ, self.WRITE, self.SIZE, self.IOCTL = (self.places.get("flash " + n) for n in ("read", "write", "size", "query"))
+        self.ROOM = self.places.get("flash room")
         for part, count, at in self.model["preloaded"]:
             self.uc.mem_write(at, bytes(parts[part][:count * 512]))
-        for name in ("read", "write", "size", "query", *map(str, range(1, 9))):      # open, close, sync...
+        for name in ("read", "write", "size", "room", "query", *map(str, range(1, 9))):      # open, close, sync...
             self.hook("flash " + name, self._flash)
         if start_mode is not None:
             self.uc.hook_add(UC_HOOK_CODE, self._start, None, *[self.place("first message")] * 2)
@@ -1280,12 +1281,12 @@ class Camera(XZ2):
                 data[lo:hi] = uc.mem_read(buf, hi - lo)
             self.flash_log.append({"ms": self.ms, "op": "read" if at == self.READ else "write", "ok": bool(ok),
                                    "partition": hex(part), "sector": hex(start), "count": count})
-        elif at == self.SIZE:
+        elif at in (self.SIZE, self.ROOM):
             uc.mem_write(start, struct.pack("<I", self.SECTORS.get(part, 0)))
         elif at == self.IOCTL and start == 0x2000:         # blocks, pages in a block, sectors in a page, bytes in a sector
             uc.mem_write(buf, struct.pack("<4I", self.SECTORS.get(part, 0) // 256, 64, 4, 512))
-        elif at == self.IOCTL and part in (0x2001, 0x2003):  # sector size; address of the preloaded copy
-            uc.mem_write(start, struct.pack("<I", 512 if part == 0x2001 else self.model["preloaded"][0][2]))
+        elif at == self.IOCTL and part in (0x2001, 0x2003):  # sectors in a block; address of the preloaded copy
+            uc.mem_write(start, struct.pack("<I", (256 if self.ROOM else 512) if part == 0x2001 else self.model["preloaded"][0][2]))
         uc.reg_write(A.UC_ARM_REG_R0, ok)
         uc.reg_write(A.UC_ARM_REG_PC, self.lr())
 
@@ -1771,6 +1772,7 @@ class LabCamera(Camera):
             self.wake_up(*woken)
         self.mode(2)                                        # dial at P
         part, sectors = self.model["internal"]
+        self.parts.setdefault(part, bytearray(b"\xff") * (sectors * 512))      # saved by an earlier version
         self.internal = Store(self, "internal memory", self.parts[part], sectors)
         if self.internal.data[510:512] != b"\x55\xaa":
             blank_fat(sectors, 0x37, 32, 4, b"FAT12   ", 4, self.internal.data)          # as the firmware formats it

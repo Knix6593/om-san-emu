@@ -16,7 +16,7 @@ Good places to start. Those marked * need a real camera.
 |---|---|
 | XZ-2 | Why do the three pictures of an ISO bracket come out equally bright? Exif has the right values |
 | XZ-2 * | Does the camera switch itself off with a locked card that has photos on it? The emulated one does |
-| XZ-2 | What does the update routine (0x35FAF0) check, and what is left if an update fails? Unknown, and a reason not to flash anything |
+| XZ-2 * | What does the boot loader do when an update was interrupted, or the new program does not start? The [update routine](xz2-boot-flash-kernel.md#updating-from-a-card) is known now, the boot loader is not in the update file. A reason not to flash anything |
 | XZ-2 | FlashAir and Eye-Fi cards: the menus are there, no such card is modelled |
 | XZ-10 | How does the raw picture leave the sensor? Photos and movies wait for it |
 | XZ-10 * | Do the motors at 0xE23A4050 belong to the stabiliser? |

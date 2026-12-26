@@ -142,9 +142,10 @@ do the same with a full-size picture, with halved columns and the third size.
   decision here; whether a real one does it is not known.
 - **Update from a card:** at start (0x61C95C), a locked card and settings byte +0x155 at 0x6FE09234 equal to 3 make the camera look for
   `FIRMWARE\FIRMWARE.BIN` (0x35FDEC) and update itself (0x35FAF0), or show "FIRM UP ERR". An empty settings store (0xFF) counts as 3, so it is probably how the
-  factory did it. The name appears a second time at 0x39D140. The emulator skips this check.
-- Internal memory: init 0xBAF4, read 0xBBA4, write 0xBC04, sync 0xBC64, open 0xBC9C, close 0xBCF4, size 0xBD84. 20 MB in
-  flash partition 0x69. The camera formats it as partition type 4 at sector 0x37, FAT12, 32 sectors per cluster, 512
+  factory did it. The emulator skips this check. The way for
+  owners is another one, from playback: see [Updating from a card](xz2-boot-flash-kernel.md#updating-from-a-card).
+- Internal memory: init 0xBAF4, read 0xBBA4, write 0xBC04, sync 0xBC64, open 0xBC9C, close 0xBCF4, size 0xBD84. 20 MB
+  assumed. It is partition 8 of another table, not the start of 0x69, as earlier versions of this file said: an update writes the program there. The camera formats it as partition type 4 at sector 0x37, FAT12, 32 sectors per cluster, 512
   root entries.
 
 ## Sound

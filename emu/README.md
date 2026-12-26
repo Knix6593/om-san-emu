@@ -11,6 +11,7 @@ instead of `py`.
 | `xz2_card.py`, `xz2_image.py`, `xz2_movie.py`, `xz2_sound.py`, `xz2_stabiliser.py` | cards, photos, movies, sound, the second processor |
 | `san_probe.py` | unpacks update files |
 | `san_patch.py`, `san_debug.py` | changed firmware, debugger |
+| `san_update.py` | the camera's own update from an SD card |
 | `san_check.py`, `golden.json` | regression check and its reference |
 
 The names that start with `xz2_` are from when there was only one camera. They serve all of them.
@@ -137,6 +138,21 @@ connected unless you give a hold time:
 | `--jammed-lens` | see the camera's own error handling |
 
 ![USB, HDMI, AV, viewfinder, internal memory and jammed lens](../docs/img/connections.png)
+
+## Updating the camera from a card
+
+**In the emulator only.** The XZ-2 updates itself here with its own routine, from `FIRMWARE/FIRMWARE.BIN` on an SD card:
+
+1. Switch the camera off.
+2. **Card > Put the original update on this card**, or **Put an update with changes on this card...** and choose a patch file. It is made from your own update file.
+3. Switch on and press playback (P). The camera shows `FIRMWARE VERSION  YES/NO`.
+4. Left arrow for YES, then OK. It shows `EXCHANGING`, then the version, and switches itself off.
+5. Switch on. The camera now runs what is in its flash, also the next time you start the emulator. Settings are kept.
+
+To go back, do the same with the original update, or use **Factory reset**. `py emu/san_update.py UPDATE.bin card.img --patch my.json` makes a card image instead.
+
+**Never use such a file or card in a real camera.** The camera would take it, and no way back is known if it does not start afterwards.
+[What the routine checks and writes](../docs/xz2-boot-flash-kernel.md#updating-from-a-card)
 
 ## Cards
 

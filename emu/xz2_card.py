@@ -297,6 +297,73 @@ def files(disk):
     return dict(walk(chain(struct.unpack_from("<I", head, 44)[0]) if bits == 32 else bytes(disk[root:data]), ""))
 
 
+def put(disk, folder, name, data):
+    """Write a file into a folder of the main folder of a FAT16 or FAT32 card, as a computer would. Both names in 8.3 capitals. A folder
+    of that name is thrown away first, with the files in it."""
+    boot = struct.unpack("<I", disk[454:458])[0] * 512
+    head = bytes(disk[boot:boot + 512])
+    wide = head[82:87] == b"FAT32"
+    if disk[510:512] != b"\x55\xaa" or not (wide or head[54:59] == b"FAT16"):
+        raise ValueError("files can only be put on FAT16 and FAT32 cards")
+    per, reserved, copies, entries = struct.unpack_from("<BHBH", head, 13)
+    size = struct.unpack_from("<I", head, 36)[0] if wide else struct.unpack_from("<H", head, 22)[0]
+    cluster, fat, width, end = per * 512, boot + reserved * 512, 4 if wide else 2, 0x0FFFFFFF if wide else 0xFFFF
+    root = fat + copies * size * 512
+    area = root + entries * 32
+    table = list(struct.unpack(f"<{size * 512 // width}{'I' if wide else 'H'}", disk[fat:root - (copies - 1) * size * 512]))
+    last = min(len(table), (len(disk) - area) // cluster + 2)
+    if wide:
+        root, entries = area + (struct.unpack_from("<I", head, 44)[0] - 2) * cluster, cluster // 32
+    listed = disk[root:root + entries * 32]
+
+    def free(c):
+        got = b""
+        while 2 <= c < last:
+            got += disk[area + (c - 2) * cluster:area + (c - 1) * cluster] if len(got) < 1 << 16 else b""
+            following, table[c] = table[c], 0
+            c = following
+        return got
+
+    def begins(e):
+        return struct.unpack_from("<H", e, 26)[0] | (struct.unpack_from("<H", e, 20)[0] << 16 if wide else 0)
+
+    at = next((i for i in range(0, len(listed), 32) if listed[i:i + 11] == folder.ljust(11).encode()), None)
+    if at is not None:
+        inside = free(begins(listed[at:at + 32]))
+        for i in range(64, len(inside), 32):
+            if inside[i] and inside[i] != 0xE5 and not inside[i + 11] & 0x18:
+                free(begins(inside[i:i + 32]))
+    else:
+        at = next(i for i in range(0, len(listed), 32) if listed[i] in (0, 0xE5))
+    need = 1 + -(-len(data) // cluster)
+    first = run = 2
+    for c in range(2, last):                                # a place where it fits in one piece
+        if table[c]:
+            run = c + 1
+        elif c - run + 1 == need:
+            first = run
+            break
+    else:
+        raise ValueError("the card is too full")
+    table[first] = end
+    table[first + 1:first + need] = [*range(first + 2, first + need), end]
+    packed = struct.pack(f"<{len(table)}{'I' if wide else 'H'}", *table)
+    for copy in range(copies):
+        disk[fat + copy * size * 512:fat + (copy + 1) * size * 512] = packed
+
+    def entry(name, kind, c, length):
+        stem, _, ending = name.partition(".") if name.strip(".") else (name, "", "")
+        return struct.pack("<8s3sB8xHHHHI", stem.ljust(8).encode(), ending.ljust(3).encode(), kind, c >> 16, 0x6000, 0x4D9B, c & 0xFFFF, length)
+
+    disk[root + at:root + at + 32] = entry(folder, 0x10, first, 0)
+    inside = entry(".", 0x10, first, 0) + entry("..", 0x10, 0, 0) + entry(name, 0x20, first + 1, len(data))
+    where = area + (first - 2) * cluster
+    disk[where:where + cluster] = inside.ljust(cluster, b"\0")
+    disk[where + cluster:where + cluster + len(data)] = data
+    if wide:                                                # the count of free clusters is not known any more
+        disk[boot + 512 + 488:boot + 512 + 496] = b"\xff" * 8
+
+
 def clusters(disk, data, cluster, c, follow, end, most):
     """The contents of a chain; neighbours are read in one go."""
     out, got = [], 0
