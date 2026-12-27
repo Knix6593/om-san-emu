@@ -12,6 +12,8 @@ the tool, or it was unsure.
   records  names of the resource records in the update file
   flash    how its lowest flash calls look: "partitions" (device, partition, sector, count, buffer) or "devices", where
            each partition is a device of its own (partition, sector, count, buffer)
+  flash chip   milliseconds for a page of 2 KB to be read or written, bus included, and for a block of 64 pages to be erased: typical
+           values for OneNAND, not measured on a camera. copies: partitions whose new contents go to another block first
   resources   (partition, sector) in flash of each resource record of the update file
   places   addresses in the firmware
   zeros    partitions that are zero in a new camera, not erased
@@ -59,6 +61,7 @@ XZ2 = {
     "name": "XZ-2", "update": "SAN_E_531_1300", "chip": "EV6",
     "sha256": "1552da3c0bb3d829a23f7c17426673e86fcaf33bee0cc714db9a1b6fac38479d",          # v1.3, main record
     "start": 0, "vectors": 0, "helper": False, "records": ("ND1", "ND2"), "flash": "partitions", "resources": ((0x69, 0xA000), (0x69, 0x18600)), "internal": (0x32, 0xA000),
+    "flash chip": {"read": 0.08, "program": 0.3, "erase": 2.0, "copies": (0x68, 0x6C)},
     "preloaded": ((0x68, 0x100, 0x6FFBF000), (0x6C, 0x100, 0x6FFDF000), (0x67, 0x1C0, 0x6FF7F000)),
     "places": {
         # kernel

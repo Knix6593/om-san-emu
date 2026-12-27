@@ -75,6 +75,8 @@ def build(path, patches=()):
 def installed(model, parts, size):
     """The main program that an update left in the flash, or None if there never was one. size: of the original program."""
     info = bytes(parts.get(0x65, b"")[:0x38])
+    if info[:4] != b"0IPI" and model["places"].get("flash room") and info.strip(b"\xff"):
+        raise NoProgram("The update was interrupted while the boot record was being written. A real camera may not know where its program is.")
     if info[:4] != b"0IPI" or not model["places"].get("flash room"):
         return None
     if struct.unpack_from("<I", info, 0xC)[0] == LOST:

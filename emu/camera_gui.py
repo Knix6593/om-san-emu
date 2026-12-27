@@ -18,6 +18,7 @@ import multiprocessing as mp
 import os
 import platform
 import queue
+import random
 import subprocess
 import sys
 import tempfile
@@ -34,7 +35,7 @@ import san_update
 import xz2_card
 import xz2_sound
 
-VERSION = "0.14"
+VERSION = "0.15"
 SOURCE = "https://github.com/Knix6593/om-san-emu"
 HERE = getattr(sys, "_MEIPASS", os.path.dirname(os.path.dirname(os.path.abspath(__file__))))     # inside the .exe, or the main folder
 HOME = os.path.join(os.path.expanduser("~"), ".om-san-emu")
@@ -68,9 +69,10 @@ def save_state(model, records, parts, card, backup, patched=""):
     with zipfile.ZipFile(path + ".new", "w", zipfile.ZIP_DEFLATED, compresslevel=1) as z:
         for name, data, a, b in own_data(model, parts, records):
             z.writestr(name, bytes(data[a:b]))
-        if parts.get(0x65, b"")[:4] == b"0IPI":              # updated from a card: its resource records may be others than in the file
-            for (part, sector), r in zip(model["resources"], records):
-                z.writestr(f"record_{part:02X}_{sector:X}", bytes(parts[part][sector * 512:sector * 512 + len(r)]))
+        for (part, sector), r in zip(model["resources"], records):         # updated from a card, or an update was interrupted
+            now = bytes(parts[part][sector * 512:sector * 512 + len(r)])
+            if now != bytes(r):
+                z.writestr(f"record_{part:02X}_{sector:X}", now)
         z.writestr("card", card.pack())
         z.writestr("backup", bytes(backup))
         z.writestr("patches", patched)
@@ -164,6 +166,7 @@ class Runner:
     def __init__(self, pipe, path, post, patches=()):
         self.pipe, self.m, self.plugged, self.has_card, self.mode = pipe, None, {}, True, 2
         self.light, self.focus, self.picture, self.down, self.quit = 1500.0, 1050, None, {}, False
+        self.chip_speed, self.cutting, self.passing = True, False, 0            # flash as slow as a real chip; lose the power in a flash write
         self.trouble, self.streaming, self.heard, self.last, self.sent, self.usb_said, self.speed = None, False, 0, None, 0.0, 0, (time.perf_counter(), 0)
         self.post, self.last_one, self.slept = post, None, 0.0      # the camera that was switched off last, and when
         self.clicked, self.locked = (None, 0), False
@@ -208,7 +211,8 @@ class Runner:
             image = self.parts and san_update.installed(self.model, self.parts, len(image)) or image
         except ValueError as e:
             self.tell("log", f"{e} The emulator starts the one from the file instead")
-        m = self.m = x.LabCamera(image, *self.nd, parts=self.parts, card=self.card, live=True, model=self.model, woken=woken)
+        m = self.m = x.LabCamera(image, *self.nd, parts=self.parts, card=self.card, live=True, model=self.model, woken=woken, chip_speed=self.chip_speed)
+        m.cut_at = self.cut_at
         self.parts = m.parts
         m.set_date(calendar.timegm(time.localtime()), self.backup)
         self.last, self.usb_said, self.start, self.speed = None, 0, time.perf_counter(), (time.perf_counter(), 0)
@@ -259,6 +263,25 @@ class Runner:
             self.tell("state", "saving")
         save_state(self.model, self.nd, self.parts, self.card, self.backup, self.patched)
         self.tell("state", "asleep" if asleep else "off")
+
+    def cut_at(self, part, start, count):
+        """Asked by the emulator at every flash write: how far into it the power goes, or None."""
+        if not self.cutting:
+            return None
+        self.passing -= 1
+        if self.passing >= 0:
+            return None
+        self.cutting = False
+        return random.random()
+
+    def no_power(self):
+        """The battery was taken out, or went by itself in the middle of a flash write."""
+        for part, sector, doing in self.m.cut:
+            self.tell("log", f"Power lost while the flash was {doing}, partition {part}, sector {sector}")
+        if not self.m.cut:
+            self.tell("log", "Power lost; the flash was not busy")
+        self.m.left = None
+        self.power_off()
 
     def wakes(self, name):
         return self.last_one.wakes(name) if self.last_one and self.last_one.left else name == "power"
@@ -373,7 +396,17 @@ class Runner:
             self.tell("exported", a[0], len(files))
         elif what == "battery":
             if m:
-                self.power_off()
+                m.cut_power()
+                self.no_power()
+        elif what == "chip speed":
+            self.chip_speed = a[0]
+            if m:
+                m.flash_chip = a[0] and self.model.get("flash chip") or None
+                m.flash_jobs.clear()
+        elif what == "cut":                                 # patience: how many more writes to let pass
+            self.passing = random.randrange(a[0]) if a[0] else 0
+            self.cutting = True
+            self.tell("log", "The power will go during " + (f"one of the next {a[0]} flash writes" if a[0] else "the next flash write"))
         elif what == "reset":
             self.quit = "reset"
 
@@ -469,7 +502,9 @@ class Runner:
                 m.uc.going, self.m = False, None
                 continue
             self.news()
-            if m.off and m.ms > m.off + 2500:               # lens parked, everything written
+            if m.dead and m.cut:                            # in the middle of a flash write
+                self.no_power()
+            elif m.off and m.ms > m.off + 2500:             # lens parked, everything written
                 self.power_off()
             elif self.quit == "reset":
                 m.uc.going = False
@@ -595,7 +630,9 @@ class Window:
                           ("Back to the original firmware", self.no_patch), None, ("Save photos to a folder...", self.export),
                           ("Show settings folder", lambda: show_folder(HOME)), None, ("Exit", self.close))),
                 ("Camera", (("Power", lambda: (self.touch("power", True), self.tk.after(150, self.touch, "power", False))),
-                            ("Take out the battery", lambda: self.send("battery")), None,
+                            ("Take out the battery", lambda: self.send("battery")),
+                            ("Cut the power in the next flash write", lambda: self.send("cut", 0)),
+                            ("Cut the power in one of the next 100 flash writes", lambda: self.send("cut", 100)), None,
                             ("Factory reset and empty card...", self.reset))),
                 ("Card", ()),
                 ("Help", (("Keyboard and mouse", self.help), ("Save speed report", self.report), ("About", self.about)))):
@@ -1024,6 +1061,8 @@ class Window:
             hold(row, "Viewfinder button", "vf-button")
         check(f, "Memory card", lambda on: self.send("card", on), True)
         check(f, "Card's lock switch", lambda on: self.send("lock", on))
+        if self.model.get("flash chip"):
+            check(f, "Flash as slow as a real chip", lambda on: self.send("chip speed", on), True)
 
         f = group("In front of the lens")
         row = ttk.Frame(f)

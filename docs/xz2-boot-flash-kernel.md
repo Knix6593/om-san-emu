@@ -45,7 +45,9 @@ link at 0xE1E02400 (commands 0x78000000 and 0x7C000000, reply marked 0x53), filt
 ## Flash
 - OneNAND-compatible, maker ID 0x98 (Toshiba), device 0x2x (512 blocks) or 0x3x (1,024 blocks), 64 pages per block.
   Low-level driver 0x3EB44-0x3FF50, bad-block table magic `REPL`, string `TSBPARTI` at 0xB059F8. Format through ioctl
-  0x2082/0x2084 (0x1D65C -> 0x1BBF8). The emulator serves partitions at the calls below; the chip is not modelled.
+  0x2082/0x2084 (0x1D65C -> 0x1BBF8). The emulator serves partitions at the calls below, with the time a chip takes (see
+  [Speed and power loss](#speed-and-power-loss)); its registers are not modelled.
+- The contents reach sector 0x22F00, about 70 MB, so the chip has 1,024 blocks of 128 KB if the driver's two sizes are all there are.
 - Calls (device 0x63): read 0xB5FC, write 0xB64C (r1 partition, r2 sector, r3 count, [sp] buffer), size 0xB724, ioctl
   0xB794 (0x2001 sectors in a block, 0x100; 0x2003 address of preloaded calibration).
 - The map is a table at 0xB955F8 of {id, partition, start, count}:
@@ -97,8 +99,38 @@ There is no signature, and no encryption beyond the known scramble.
   start sector, length, bytes reserved, a word, and a byte for "valid".
 - **NPI** (12 bytes, `0ILN`, 0xC, 0xF0000C): the difference of the two words, 15 MB, is reserved for the program. v1.3 uses 11.6 MB.
 - **User settings survive.** Neither 0x22E00 nor the settings block in 0x68 is reset.
-- **Interrupted while the main program is written:** 0x0BADC0DE stays. The updater is part of the main program, so it is gone too. What the boot loader does then is not known.
+- **Interrupted:** see the table below. While the main program is written, 0x0BADC0DE stays. The updater is part of the main program, so it is gone too. What the boot loader does then is not known.
 - **Not known:** the boot record of a real camera, and so where its program really is.
+
+## Speed and power loss
+**How the driver writes** (0x1CB5C): sectors are 512 bytes, pages 2 KB, blocks 128 KB.
+- Whole blocks: all of them are erased first, then written page by page. A block that is written in part is read, erased and written whole, so even
+  the one sector of the boot record costs a whole block.
+- Partitions 0x68 and 0x6C are kept in several blocks (0x456C0): the next one is erased and filled, and its last page makes it the valid one. A power
+  loss leaves the old contents.
+- Everything else is changed in place, the user settings and the boot record included. There is no second copy.
+- The driver waits in a loop (0x3EB44), so the task keeps the processor.
+
+**Times in the emulator,** in `san_models.py`: 0.08 ms to read a page, 0.3 ms to write one, 2 ms to erase a block. These are typical for OneNAND, not measured on a camera.
+With them live view starts 33 ms later, saving the settings takes 21 ms, and an update writes for about 8 s: ND1 5.6 s, main program 2.5 s.
+
+**Power loss** leaves what the chip was doing half done: bits that were being erased are partly still 0, bits that were being written partly still 1, in a fixed random pattern. That pattern is a guess.
+
+| Power goes while | After the next start, in the emulator |
+|---|---|
+| ND1 is written, English already done | works; the update can be repeated and completes |
+| ND1 is erased | works, but every text reads `NO NAND`; the update can still be repeated and completes |
+| ND2 is written | works; the update can be repeated |
+| the boot record is written or marked | the record is lost or says 0x0BADC0DE, although the old program may still be whole |
+| the main program is written | no whole program; 0x0BADC0DE |
+| the boot record is finished | before its first page is written: record lost, new program whole. After it: installed |
+| settings 0x22E00 are erased | the block has no checksum and wrong values are used: the original crashed once at the next start (0x4B6714) and started the time after |
+| settings 0x22E00 are written, first half done | the settings are kept |
+| 0x68 is written | the state before |
+
+So up to the boot record an update can be repeated. From there on, about 2.6 s with these times, everything depends on the boot loader. The emulator has none: it says so and starts the program from the file.
+
+In the window: Camera > Take out the battery, or cut the power in one of the next flash writes; "Flash as slow as a real chip" switches the times off. The checks in `san_check.py` run without them.
 
 ## ND1 and ND2
 - Sector 0 is a directory: 4-byte magic, u16 data start (sector + 0x20), u16 total sectors, then (size, start) pairs

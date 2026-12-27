@@ -45,7 +45,7 @@ STAND-INS, which invent what the camera sees:
 NOT MODELLED: what the settings do to the colours (white balance, picture modes, art filters), noise, the stabiliser's filters and lens group, HDMI copy protection, printing, writing
 to the camera over USB, remote cable, wireless flash.
 
-GUESSED: the grey filter's strength (3 stops), the exposure a middle grey needs, sensor-ADC readings (battery full, everything else mid-scale), TCM size, 60 Hz panel, 72 MHz sensor clock,
+GUESSED: flash times and what a power loss leaves (san_models.py, FlashJob), the grey filter's strength (3 stops), the exposure a middle grey needs, sensor-ADC readings (battery full, everything else mid-scale), TCM size, 60 Hz panel, 72 MHz sensor clock,
 tick rate (one per --period code blocks, not real time), and every other register, which reads back the last value
 written. A register polled over 64 times from one place (4096 if the firmware wrote it) gets made-up changing
 values; those are the "guessed polls".
@@ -61,6 +61,7 @@ import json
 import math
 import os
 import platform
+import random
 import struct
 import sys
 import threading
@@ -1162,7 +1163,7 @@ class XZ2:
             if self.why == ("exception", 2):
                 self.swi += 1
                 pc = self._enter(0x13, 0x08, pc)
-            elif self.why in ("tick", "wfi") or self.live and self.why is None:
+            elif self.why in ("tick", "wfi", "flash") or self.live and self.why is None:
                 if self.why == "wfi":
                     pc = self.idle_at
                     if self.active() != NO_IRQ and self.restless < 100:      # no sleep while an interrupt is waiting
@@ -1236,18 +1237,102 @@ def blank_flash(model, records):
     return parts
 
 
+class FlashJob:
+    """One flash call that takes the chip's time. Pieces of work in the firmware's order (0x1CB5C): blocks that are written in part are read,
+    erased and written whole; of the others all are erased first, then written page by page. A partition kept in copies is written to
+    a block that is not in use, whose last page makes it the valid one (0x456C0): it changes at the very end."""
+    PAGE, BLOCK = 2048, 131072
+
+    def __init__(self, chip, begin, data, lo, new, copies, size):
+        self.data, self.lo, self.new, self.at, self.steps, self.done = data, lo, new, begin, [], 0
+        page, block = self.PAGE, self.BLOCK
+        if new is None:
+            self.add(chip["read"] * ((lo + size + page - 1) // page - lo // page))
+            return
+        if copies:
+            self.add(chip["erase"] + 64 * chip["program"] + chip["read"] * 64, "all")
+            return
+        first, last = lo // block, (lo + size - 1) // block
+        whole = [b for b in range(first, last + 1) if lo <= b * block and (b + 1) * block <= lo + size]
+        edges = [b for b in range(first, last + 1) if b not in whole]
+        for b in [b for b in edges if b < (whole or [last + 1])[0]]:
+            self.rewrite(chip, b)
+        for b in whole:
+            self.add(chip["erase"], "erase", b * block, block)
+        for b in whole:
+            self.pages(chip, b)
+        for b in [b for b in edges if whole and b > whole[-1]]:
+            self.rewrite(chip, b)
+
+    def add(self, ms, *what):
+        self.at += ms
+        self.steps.append((self.at, ms, *what))
+
+    def pages(self, chip, b, kept=None):
+        for p in range(b * self.BLOCK, (b + 1) * self.BLOCK, self.PAGE):
+            self.add(chip["program"], "program", p, kept)
+
+    def rewrite(self, chip, b):
+        at = b * self.BLOCK
+        kept = bytearray(self.data[at:at + self.BLOCK])
+        a, z = max(at, self.lo), min(at + len(kept), self.lo + len(self.new))
+        kept[a - at:z - at] = self.new[a - self.lo:z - self.lo]
+        self.add(64 * chip["read"])
+        self.add(chip["erase"], "erase", at, self.BLOCK)
+        self.pages(chip, b, (at, kept))
+
+    def page(self, p, kept):
+        return bytes(kept[1][p - kept[0]:p - kept[0] + self.PAGE]) if kept else bytes(self.new[p - self.lo:p - self.lo + self.PAGE])
+
+    def go_on(self, ms):
+        """Do what the chip has finished by now. True when all is done."""
+        while self.done < len(self.steps) and self.steps[self.done][0] <= ms:
+            _, _, *what = self.steps[self.done]
+            self.done += 1
+            if what[:1] == ["erase"]:
+                n = len(self.data[what[1]:what[1] + what[2]])
+                self.data[what[1]:what[1] + n] = b"\xff" * n
+            elif what[:1] == ["program"]:
+                data = self.page(what[1], what[2])
+                self.data[what[1]:what[1] + len(data)] = data
+            elif what:
+                self.data[self.lo:self.lo + len(self.new)] = self.new
+        return self.done == len(self.steps)
+
+    def cut(self, ms):
+        """The power goes. Bits that were being cleared are partly still 1, bits that were being erased partly still 0. Which ones is
+        up to chance on a real chip; here it is the same every time. Says what was going on."""
+        if self.go_on(ms):
+            return None
+        _, _, *what = self.steps[self.done]
+        noise = lambda at, n: random.Random(at).randbytes(n)
+        mix = lambda a, b: (int.from_bytes(a, "little") | int.from_bytes(b, "little")).to_bytes(len(a), "little")
+        if what[:1] == ["erase"]:
+            old = bytes(self.data[what[1]:what[1] + what[2]])
+            self.data[what[1]:what[1] + len(old)] = mix(old, noise(what[1], len(old)))
+            return "erasing"
+        if what[:1] == ["program"]:
+            data = self.page(what[1], what[2])
+            self.data[what[1]:what[1] + len(data)] = mix(data, noise(what[1], len(data)))
+            return "writing"
+        return "writing a copy" if what else "reading"
+
+
 class Camera(XZ2):
     """XZ2 plus flash. Partition codes are the firmware's; sizes other than 0x67's 0x1C0 are assumed."""
     SECTORS = {0x64: 0x6000, 0x65: 0x100, 0x66: 0x8000, 0x67: 0x200, 0x68: 0x100, 0x69: 0x40000,
                0x6A: 0x100, 0x6B: 0x100, 0x6C: 0x100, 0x6D: 0x100}
 
-    def __init__(self, image, nd1, nd2, parts=None, start_mode=None, **kw):
+    def __init__(self, image, nd1, nd2, parts=None, start_mode=None, chip_speed=False, **kw):
         super().__init__(image, **kw)
         if parts is None:
             parts = blank_flash(self.model, (nd1, nd2))
         self.parts, self.flash_log, self.start_mode = parts, [], start_mode
         self.READ, self.WRITE, self.SIZE, self.IOCTL = (self.places.get("flash " + n) for n in ("read", "write", "size", "query"))
         self.ROOM = self.places.get("flash room")
+        self.flash_chip = chip_speed and self.model.get("flash chip") or None      # None: flash takes no time
+        self.flash_jobs, self.chip_free = {}, 0.0        # calls going on, by the stack pointer of their task
+        self.cut, self.cut_at = [], None                    # cut_at(partition, sector, count): how far into this write the power goes, 0 to 1, or None
         for part, count, at in self.model["preloaded"]:
             self.uc.mem_write(at, bytes(parts[part][:count * 512]))
         for name in ("read", "write", "size", "room", "query", *map(str, range(1, 9))):      # open, close, sync...
@@ -1271,13 +1356,15 @@ class Camera(XZ2):
         else:
             buf = self.word(uc.reg_read(A.UC_ARM_REG_SP))
         ok = 1
+        if self.flash_chip and at in (self.READ, self.WRITE) and not self._chip_works(uc, at, part, start, count, buf):
+            return                                          # not finished: the same call again in the next millisecond
         if at in (self.READ, self.WRITE):
             data = self.parts.get(part)
             lo, hi = start * 512, (start + count) * 512
             ok = int(data is not None and hi <= len(data))
             if ok and at == self.READ:
                 uc.mem_write(buf, bytes(data[lo:hi]))
-            elif ok:
+            elif ok and not self.flash_chip:
                 data[lo:hi] = uc.mem_read(buf, hi - lo)
             self.flash_log.append({"ms": self.ms, "op": "read" if at == self.READ else "write", "ok": bool(ok),
                                    "partition": hex(part), "sector": hex(start), "count": count})
@@ -1289,6 +1376,39 @@ class Camera(XZ2):
             uc.mem_write(start, struct.pack("<I", (256 if self.ROOM else 512) if part == 0x2001 else self.model["preloaded"][0][2]))
         uc.reg_write(A.UC_ARM_REG_R0, ok)
         uc.reg_write(A.UC_ARM_REG_PC, self.lr())
+
+
+    def _chip_works(self, uc, at, part, start, count, buf):
+        """True when a call is finished. The firmware waits for the chip in a loop, so the task keeps the processor; interrupts and tasks
+        of higher priority go on. Less than a millisecond is carried over to the next call."""
+        key, call = uc.reg_read(A.UC_ARM_REG_SP), (at, part, start, count)
+        if self.flash_jobs.get(key, (None,))[0] != call:
+            data, lo = self.parts.get(part), start * 512
+            if data is None or lo + count * 512 > len(data) or not count:
+                return True
+            new = None if at == self.READ else bytes(uc.mem_read(buf, count * 512))
+            job = FlashJob(self.flash_chip, max(self.ms, self.chip_free), data, lo, new, part in self.flash_chip["copies"], count * 512)
+            self.chip_free = job.at
+            self.flash_jobs[key] = call, job
+            share = self.cut_at(part, start, count) if new is not None and self.cut_at else None
+            if share is not None:
+                return self.cut_power(self.ms + (job.at - self.ms) * share)
+        job = self.flash_jobs[key][1]
+        if job.at < self.ms + 1:                            # ends within this millisecond
+            job.go_on(job.at)
+            del self.flash_jobs[key]
+            return True
+        job.go_on(self.ms)
+        uc.reg_write(A.UC_ARM_REG_PC, at)
+        self._halt("flash")
+        return False
+
+    def cut_power(self, ms=None):
+        """The battery is gone, now or at a moment within the flash call that has just begun. What the chip was doing stays half done."""
+        self.cut = [(hex(call[1]), hex(call[2]), what) for call, job in self.flash_jobs.values() if (what := job.cut(self.ms if ms is None else ms))]
+        self.flash_jobs, self.dead, self.off = {}, True, self.off or self.ms
+        self.uc.emu_stop()
+        return False
 
 
 LOCKED = -14                                                # answer of the card calls: write-protected
